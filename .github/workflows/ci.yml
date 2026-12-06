@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+      - name: Run Rust test suite
+        run: cargo test --workspace
+      - name: Build release API binary
+        run: cargo build --release --bin turats-api
+
+  web-e2e:
+    runs-on: ubuntu-latest
+    needs: rust-backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build API debug binary for E2E
+        working-directory: backend
+        run: cargo build --bin turats-api
+      - name: Install web dependencies & Playwright Chromium
+        working-directory: web
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Build production web bundle
+        working-directory: web
+        run: npm run build
+      - name: Run Playwright E2E + Axe WCAG AA
+        working-directory: web
+        run: npx playwright test

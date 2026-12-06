@@ -1,0 +1,29 @@
+[
+ {
+  "scope": "app",
+  "theme": "custom",
+  "axes": "light/geometric-sans/emerald",
+  "shape": "app screen",
+  "hero": "HeroSearchCard 3-mode",
+  "nav": "glass-topbar",
+  "footer": "floating-bottom-nav",
+  "imagery": "procedural book covers",
+  "photos": [],
+  "entry": "web/src/App.tsx",
+  "fingerprint": "liquid-glass-turats-v1",
+  "sections": [
+   "hero",
+   "primitives",
+   "books",
+   "reader-stabilo",
+   "states"
+  ],
+  "signature": "Floating Liquid Glass chrome framing solid Arabic parchment sheets",
+  "waived": [
+   "37"
+  ],
+  "prompt": "Design UI/UX macOS Golden Gate Liquid Glass Perpus Islam",
+  "date": "2026-12-06",
+  "mode": "build"
+ }
+]

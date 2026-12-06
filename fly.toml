@@ -1,0 +1,35 @@
+app = "perpus-islam"
+primary_region = "sin"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  HOST = "0.0.0.0"
+  PORT = "8080"
+  STATIC_DIR = "/app/web-dist"
+  APP_BASE_URL = "https://perpus.moestech.my.id"
+  API_BASE_URL = "https://perpus.moestech.my.id"
+  GOOGLE_REDIRECT_URI = "https://perpus.moestech.my.id/api/v1/auth/google/callback"
+  SESSION_COOKIE_SECURE = "true"
+  LLM_PROVIDER = "gemini"
+  PAYMENT_PROVIDER = "midtrans"
+  EMAIL_FROM = "Perpus Islam <noreply@moestech.my.id>"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    method = "GET"
+    path = "/healthz"
+
+[[vm]]
+  memory = "512mb"
+  cpu_kind = "shared"
+  cpus = 1

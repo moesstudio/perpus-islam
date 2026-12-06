@@ -1,0 +1,27 @@
+{
+  "name": "Perpus Islam",
+  "short_name": "Perpus Islam",
+  "description": "Ruang baca kitab klasik bebas iklan dengan pencarian ibarat Arab instan, pembaca makna PDF, dan Tanya AI berujukan kitab.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f2f7f4",
+  "theme_color": "#145439",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    },
+    {
+      "src": "/icon-1024.png",
+      "sizes": "1024x1024",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

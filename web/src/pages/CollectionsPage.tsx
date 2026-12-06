@@ -1,0 +1,84 @@
+import { useEffect, useState } from "react";
+import { Trash2 } from "lucide-react";
+import { Link, useNavigate } from "react-router-dom";
+import { AppShell } from "../components/AppShell";
+import { ProceduralBookCover } from "../components/ProceduralBookCover";
+import { EmptyStateCard, ErrorBanner, SkeletonGrid } from "../components/StateViews";
+import { useApp } from "../context/AppContext";
+import { api, Book } from "../lib/api";
+import { t } from "../lib/i18n";
+
+export function CollectionsPage() {
+  const { user, locale } = useApp();
+  const navigate = useNavigate();
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [items, setItems] = useState<{ book: Book }[]>([]);
+
+  const load = async () => {
+    if (!user) {
+      setItems([]);
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await api.collections();
+      setItems(res.items);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Gagal memuat koleksi.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    load();
+  }, [user?.id]);
+
+  const removeItem = async (bookId: string) => {
+    await api.removeCollection(bookId);
+    setItems((prev) => prev.filter((item) => item.book.id !== bookId));
+  };
+
+  return (
+    <AppShell showBack backTo="/profil">
+      <div className="flex flex-col gap-6">
+        <h1 className="font-display text-2xl font-bold text-text m-0">{t(locale, "collectionsTitle")}</h1>
+        {error && <ErrorBanner message={error} onRetry={load} />}
+        {loading && <SkeletonGrid count={4} />}
+
+        {!loading && items.length === 0 && (
+          <EmptyStateCard
+            title="Belum ada kitab tersimpan"
+            description="Ketuk tombol Simpan pada halaman detail kitab untuk menaruhnya di sini."
+            actionLabel="Jelajahi katalog"
+            onAction={() => navigate("/katalog")}
+          />
+        )}
+
+        {!loading && items.length > 0 && (
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-4">
+            {items.map(({ book }) => (
+              <div key={book.id} className="bg-surface border border-border rounded-lg p-3 shadow-card flex flex-col gap-2.5">
+                <Link to={`/kitab/${book.slug}`} className="no-underline text-text flex flex-col gap-2">
+                  <ProceduralBookCover book={book} />
+                  <span className="text-sm font-bold line-clamp-2">{book.title_latin}</span>
+                </Link>
+                <button
+                  type="button"
+                  onClick={() => removeItem(book.id)}
+                  className="mt-auto h-8 rounded-pill border border-border text-xs font-semibold text-danger inline-flex items-center justify-center gap-1 hover:bg-danger-surface"
+                >
+                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Hapus</span>
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </AppShell>
+  );
+}

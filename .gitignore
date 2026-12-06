@@ -1,0 +1,10 @@
+backend/target/
+backend/data/*.json
+web/node_modules/
+web/dist/
+web/test-results/
+web/playwright-report/
+.env
+.env.*
+!.env.example
+.DS_Store
