@@ -2559,7 +2559,7 @@ pub async fn put_preferences(
             }
         }
         if let Some(font) = input.arabic_font_family {
-            if matches!(font.as_str(), "naskh" | "amiri" | "scheherazade") {
+            if matches!(font.as_str(), "uthmanic" | "naskh" | "amiri" | "scheherazade") {
                 current.arabic_font_family = font;
             }
         }

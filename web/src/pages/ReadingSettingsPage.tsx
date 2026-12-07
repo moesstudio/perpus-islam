@@ -12,7 +12,9 @@ export function ReadingSettingsPage() {
       ? "font-arabic-amiri"
       : preferences.arabic_font_family === "scheherazade"
       ? "font-arabic-scheherazade"
-      : "font-arabic-naskh";
+      : preferences.arabic_font_family === "naskh"
+      ? "font-arabic-naskh"
+      : "font-arabic-uthmanic";
 
   const fontSizeRem = (1.375 * (preferences.arabic_font_scale_pct / 100)).toFixed(3);
 
@@ -128,20 +130,27 @@ export function ReadingSettingsPage() {
 
           <div className="flex flex-col gap-2">
             <span className="text-xs font-semibold text-muted">Jenis huruf Arab</span>
-            <div className="grid grid-cols-3 gap-2">
-              {(["naskh", "amiri", "scheherazade"] as const).map((font) => (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              {([
+                { id: "uthmanic", label: "Uthmanic HAFS" },
+                { id: "naskh", label: "naskh" },
+                { id: "amiri", label: "amiri" },
+                { id: "scheherazade", label: "scheherazade" },
+              ] as const).map((font) => (
                 <button
-                  key={font}
+                  key={font.id}
                   type="button"
-                  aria-pressed={preferences.arabic_font_family === font}
-                  onClick={() => updatePreferences({ arabic_font_family: font })}
-                  className={`h-10 rounded-md border text-xs font-semibold capitalize ${
-                    preferences.arabic_font_family === font
+                  aria-pressed={preferences.arabic_font_family === font.id}
+                  onClick={() => updatePreferences({ arabic_font_family: font.id })}
+                  className={`h-10 rounded-md border text-xs font-semibold ${
+                    font.id === "uthmanic" ? "" : "capitalize"
+                  } ${
+                    preferences.arabic_font_family === font.id
                       ? "bg-accent text-on-accent border-accent"
                       : "bg-surface text-text border-border"
                   }`}
                 >
-                  {font}
+                  {font.label}
                 </button>
               ))}
             </div>

@@ -320,7 +320,9 @@ export function TextReaderPage() {
       ? "font-arabic-amiri"
       : preferences.arabic_font_family === "scheherazade"
       ? "font-arabic-scheherazade"
-      : "font-arabic-naskh";
+      : preferences.arabic_font_family === "naskh"
+      ? "font-arabic-naskh"
+      : "font-arabic-uthmanic";
 
   const fontSizeRem = (1.375 * (preferences.arabic_font_scale_pct / 100)).toFixed(3);
   const progressPct = totalSheets > 0 ? Math.min(100, Math.round((currentSheet / totalSheets) * 100)) : 0;
@@ -394,7 +396,7 @@ export function TextReaderPage() {
                 onMouseEnter={() => setCurrentSheet(page.sheet_number)}
                 className="bg-paper-reader border border-border rounded-xl p-6 sm:p-8 shadow-card flex flex-col gap-5"
               >
-                <div className="flex items-center justify-between gap-2 pb-3 border-b border-border text-xs text-muted font-arabic-naskh">
+                <div className="flex items-center justify-between gap-2 pb-3 border-b border-border text-xs text-muted font-arabic-uthmanic">
                   <span lang="ar" dir="rtl">{page.chapter_title}</span>
                   <span lang="ar" dir="rtl">{book?.title_arabic}</span>
                 </div>
@@ -663,7 +665,7 @@ export function TextReaderPage() {
                         lang={hasArabic ? "ar" : "id"}
                         dir={hasArabic ? "rtl" : "ltr"}
                         className={`${
-                          hasArabic ? "font-arabic-naskh text-base text-right" : "text-sm text-left"
+                          hasArabic ? "font-arabic-uthmanic text-base text-right" : "text-sm text-left"
                         } font-semibold flex-1 leading-snug`}
                       >
                         {ch.title}

@@ -41,7 +41,8 @@
 
   --font-display: "Satoshi", ui-sans-serif, -apple-system, sans-serif;
   --font-sans: "Satoshi", ui-sans-serif, -apple-system, sans-serif;
-  --font-arabic-naskh: "Noto Naskh Arabic", "Amiri", serif;
+  --font-arabic-uthmanic: "KFGQPC Uthmanic Script HAFS", "Amiri", "Noto Naskh Arabic", serif;
+  --font-arabic-naskh: "KFGQPC Uthmanic Script HAFS", "Noto Naskh Arabic", "Amiri", serif;
   --font-arabic-amiri: "Amiri", "Noto Naskh Arabic", serif;
   --font-arabic-scheherazade: "Scheherazade New", "Noto Naskh Arabic", serif;
 

@@ -88,7 +88,7 @@ pub struct UserReadingPreference {
     pub user_id: Uuid,
     pub pdf_night_mode: bool,
     pub catalog_columns: i16,
-    pub arabic_font_family: String, // "naskh" | "amiri" | "scheherazade"
+    pub arabic_font_family: String, // "uthmanic" | "naskh" | "amiri" | "scheherazade"
     pub arabic_font_scale_pct: i16,
     pub prefer_harakat: bool,
     pub updated_at: DateTime<Utc>,
@@ -100,7 +100,7 @@ impl UserReadingPreference {
             user_id,
             pdf_night_mode: false,
             catalog_columns: 2,
-            arabic_font_family: "naskh".to_string(),
+            arabic_font_family: "uthmanic".to_string(),
             arabic_font_scale_pct: 100,
             prefer_harakat: true,
             updated_at: Utc::now(),

@@ -18,7 +18,7 @@ export interface UserReadingPreference {
   user_id: string;
   pdf_night_mode: boolean;
   catalog_columns: 2 | 3;
-  arabic_font_family: "naskh" | "amiri" | "scheherazade";
+  arabic_font_family: "uthmanic" | "naskh" | "amiri" | "scheherazade";
   arabic_font_scale_pct: number;
   prefer_harakat: boolean;
 }

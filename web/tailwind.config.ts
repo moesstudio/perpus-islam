@@ -28,6 +28,7 @@ export default {
       fontFamily: {
         display: ["var(--font-display)"],
         sans: ["var(--font-sans)"],
+        "arabic-uthmanic": ["var(--font-arabic-uthmanic)"],
         "arabic-naskh": ["var(--font-arabic-naskh)"],
         "arabic-amiri": ["var(--font-arabic-amiri)"],
         "arabic-scheherazade": ["var(--font-arabic-scheherazade)"],

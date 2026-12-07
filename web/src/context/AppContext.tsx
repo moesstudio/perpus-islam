@@ -24,7 +24,7 @@ const DEFAULT_PREF: UserReadingPreference = {
   user_id: "",
   pdf_night_mode: false,
   catalog_columns: 2,
-  arabic_font_family: "naskh",
+  arabic_font_family: "uthmanic",
   arabic_font_scale_pct: 100,
   prefer_harakat: true,
 };
