@@ -188,12 +188,15 @@ pub async fn get_home(
 ) -> Result<impl IntoResponse, ApiErr> {
     let (free_books, most_read, syafii_books, total_books, total_authors, total_fans, total_pages, popular_fans, featured_authors, all_books) = {
         let cat = state.catalog.read().await;
-        let free_books: Vec<Book> = cat
+        let mut free_books: Vec<Book> = cat
             .books
             .iter()
             .filter(|b| b.access_tier == "free")
             .cloned()
             .collect();
+        free_books.sort_by(|a, b| (b.is_featured, b.read_count).cmp(&(a.is_featured, a.read_count)));
+        free_books.truncate(12);
+
         let mut most_read: Vec<Book> = cat.books.clone();
         most_read.sort_by(|a, b| b.read_count.cmp(&a.read_count));
         most_read.truncate(5);
@@ -205,7 +208,9 @@ pub async fn get_home(
             .take(6)
             .cloned()
             .collect();
-        let popular_fans = cat.fans.iter().take(6).cloned().collect::<Vec<_>>();
+        let mut popular_fans = cat.fans.clone();
+        popular_fans.sort_by(|a, b| b.book_count.cmp(&a.book_count));
+        popular_fans.truncate(6);
         let featured_authors = cat.authors.iter().take(6).cloned().collect::<Vec<_>>();
         (
             free_books,
@@ -477,8 +482,11 @@ pub async fn list_authors(
         });
     }
 
+    let total = authors.len();
+    authors.truncate(80);
+
     Json(serde_json::json!({
-        "total": authors.len(),
+        "total": total,
         "items": authors,
     }))
 }

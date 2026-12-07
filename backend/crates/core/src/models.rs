@@ -168,9 +168,13 @@ pub struct BookPage {
     pub sheet_number: i32,
     pub chapter_title: String,
     pub content_arabic_raw: String,
+    #[serde(default)]
     pub content_arabic_normalized: String,
+    #[serde(default)]
     pub has_harakat: bool,
+    #[serde(default)]
     pub content_with_harakat_cached: String,
+    #[serde(default)]
     pub translation_id_cached: String,
 }
 
