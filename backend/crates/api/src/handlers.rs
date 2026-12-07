@@ -227,37 +227,46 @@ pub async fn get_home(
     };
 
     let uid_opt = current_user_id_opt(&state, &headers).await;
-    let (continue_reading, announcement_banner) = {
+    let (continue_reading, recent_reads, announcement_banner) = {
         let store = state.store.read().await;
-        let cont = if let Some(uid) = uid_opt {
-            if let Some(latest) = store
+        let mut sorted_acts: Vec<&ReadingActivity> = if let Some(uid) = uid_opt {
+            store
                 .reading_activities
                 .iter()
                 .filter(|a| a.user_id == uid)
-                .max_by_key(|a| a.updated_at)
-            {
-                if let Some(book) = all_books.iter().find(|b| b.id == latest.book_id) {
-                    serde_json::json!({
-                        "book": book,
-                        "last_volume": latest.last_volume,
-                        "last_page": latest.last_page,
-                        "last_sheet": latest.last_sheet,
-                    })
-                } else {
-                    serde_json::Value::Null
-                }
-            } else {
-                serde_json::Value::Null
-            }
+                .collect()
         } else {
-            serde_json::Value::Null
+            Vec::new()
         };
+        sorted_acts.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+
+        let mut seen_books = std::collections::HashSet::new();
+        let mut recent: Vec<serde_json::Value> = Vec::new();
+        for act in sorted_acts {
+            if !seen_books.insert(act.book_id.clone()) {
+                continue;
+            }
+            if let Some(book) = all_books.iter().find(|b| b.id == act.book_id) {
+                recent.push(serde_json::json!({
+                    "book": book,
+                    "last_volume": act.last_volume,
+                    "last_page": act.last_page,
+                    "last_sheet": act.last_sheet,
+                    "updated_at": act.updated_at.to_rfc3339(),
+                }));
+                if recent.len() >= 4 {
+                    break;
+                }
+            }
+        }
+
+        let cont = recent.first().cloned().unwrap_or(serde_json::Value::Null);
         let banner = store
             .runtime_settings
             .announcement_banner
             .clone()
             .filter(|s| !s.trim().is_empty());
-        (cont, banner)
+        (cont, recent, banner)
     };
 
     Ok(Json(serde_json::json!({
@@ -269,6 +278,7 @@ pub async fn get_home(
         },
         "announcement_banner": announcement_banner,
         "continue_reading": continue_reading,
+        "recent_reads": recent_reads,
         "free_books": free_books,
         "most_read": most_read,
         "syafii_books": syafii_books,
@@ -380,12 +390,35 @@ pub async fn get_book_detail(
     };
 
     let mut is_bookmarked = false;
+    let mut last_read = serde_json::Value::Null;
     if let Some(uid) = current_user_id_opt(&state, &headers).await {
         let store = state.store.read().await;
-        is_bookmarked = store
+        let bookmark_opt = store
             .collections
             .iter()
-            .any(|c| c.user_id == uid && c.book_id == book.id);
+            .find(|c| c.user_id == uid && c.book_id == book.id);
+        is_bookmarked = bookmark_opt.is_some();
+
+        let act_opt = store
+            .reading_activities
+            .iter()
+            .filter(|a| a.user_id == uid && a.book_id == book.id)
+            .max_by_key(|a| a.updated_at);
+
+        if let Some(act) = act_opt {
+            last_read = serde_json::json!({
+                "last_volume": act.last_volume.max(1),
+                "last_page": act.last_page.max(1),
+                "last_sheet": act.last_sheet.max(1),
+            });
+        } else if let Some(col) = bookmark_opt {
+            let s = col.last_page.max(1);
+            last_read = serde_json::json!({
+                "last_volume": col.last_volume.max(1),
+                "last_page": s,
+                "last_sheet": s,
+            });
+        }
     }
 
     Ok(Json(serde_json::json!({
@@ -393,6 +426,7 @@ pub async fn get_book_detail(
         "author": author,
         "fan": fan,
         "is_bookmarked": is_bookmarked,
+        "last_read": last_read,
         "recommendations": recommendations,
     })))
 }
@@ -1295,15 +1329,23 @@ pub async fn get_book_sheets(
         book
     };
 
-    let last_sheet = {
+    let (last_sheet, is_bookmarked) = {
         let store = state.store.read().await;
-        store
+        let act_sheet = store
             .reading_activities
             .iter()
             .filter(|a| a.user_id == user.id && a.book_id == book.id)
             .max_by_key(|a| a.updated_at)
-            .map(|a| a.last_sheet)
+            .map(|a| a.last_sheet);
+        let col_opt = store
+            .collections
+            .iter()
+            .find(|c| c.user_id == user.id && c.book_id == book.id);
+        let s = act_sheet
+            .or_else(|| col_opt.map(|c| c.last_page))
             .unwrap_or(1)
+            .max(1);
+        (s, col_opt.is_some())
     };
 
     let (mut sheets, total_sheets, current_sheet, volumes, chapters) = if crate::r2::is_r2_book(&book) {
@@ -1385,6 +1427,8 @@ pub async fn get_book_sheets(
         "book": book,
         "total_sheets": total_sheets,
         "current_sheet": current_sheet,
+        "saved_sheet": last_sheet,
+        "is_bookmarked": is_bookmarked,
         "sheets": sheets,
         "volumes": volumes,
         "chapters": chapters,
@@ -1914,6 +1958,7 @@ pub async fn list_collections(
 pub struct SaveCollectionBody {
     pub last_volume: Option<i32>,
     pub last_page: Option<i32>,
+    pub last_sheet: Option<i32>,
 }
 
 pub async fn save_to_collection(
@@ -1931,30 +1976,69 @@ pub async fn save_to_collection(
         return Err(not_found("Kitab tidak ditemukan."));
     }
     let payload = body.map(|b| b.0).unwrap_or_default();
+    let has_position = payload.last_sheet.is_some() || payload.last_page.is_some();
+    let vol = payload.last_volume.unwrap_or(1).max(1);
+    let sheet = payload.last_sheet.or(payload.last_page).unwrap_or(1).max(1);
+    let now = Utc::now();
+
     let mut store = state.store.write().await;
-    if let Some(existing) = store
+    let (final_vol, final_sheet) = if let Some(existing) = store
         .collections
         .iter_mut()
         .find(|c| c.user_id == user.id && c.book_id == book_id)
     {
-        if let Some(v) = payload.last_volume {
-            existing.last_volume = v.max(1);
+        if payload.last_volume.is_some() {
+            existing.last_volume = vol;
         }
-        if let Some(p) = payload.last_page {
-            existing.last_page = p.max(1);
+        if has_position {
+            existing.last_page = sheet;
         }
+        (existing.last_volume.max(1), existing.last_page.max(1))
     } else {
         store.collections.push(BookmarkItem {
             id: Uuid::new_v4(),
             user_id: user.id,
-            book_id,
-            last_volume: payload.last_volume.unwrap_or(1).max(1),
-            last_page: payload.last_page.unwrap_or(1).max(1),
-            created_at: Utc::now(),
+            book_id: book_id.clone(),
+            last_volume: vol,
+            last_page: sheet,
+            created_at: now,
         });
+        (vol, sheet)
+    };
+
+    if has_position {
+        let today = local_jakarta_date();
+        if let Some(act) = store
+            .reading_activities
+            .iter_mut()
+            .find(|a| a.user_id == user.id && a.book_id == book_id && a.activity_date == today)
+        {
+            act.last_volume = final_vol;
+            act.last_page = final_sheet;
+            act.last_sheet = final_sheet;
+            act.updated_at = now;
+        } else {
+            store.reading_activities.push(ReadingActivity {
+                id: Uuid::new_v4(),
+                user_id: user.id,
+                book_id,
+                activity_date: today,
+                duration_seconds: 0,
+                last_volume: final_vol,
+                last_page: final_sheet,
+                last_sheet: final_sheet,
+                updated_at: now,
+            });
+        }
     }
+
     state.persist_snapshot(&store);
-    Ok(Json(serde_json::json!({ "saved": true })))
+    Ok(Json(serde_json::json!({
+        "saved": true,
+        "last_volume": final_vol,
+        "last_page": final_sheet,
+        "last_sheet": final_sheet,
+    })))
 }
 
 pub async fn remove_from_collection(

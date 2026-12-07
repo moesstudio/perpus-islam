@@ -19,6 +19,7 @@ export function HomePage() {
   const [data, setData] = useState<{
     stats: { total_books: number; total_authors: number; total_fans: number; total_pages: number };
     continue_reading: { book: Book; last_volume: number; last_page: number; last_sheet: number } | null;
+    recent_reads?: { book: Book; last_volume: number; last_page: number; last_sheet: number; updated_at?: string }[];
     free_books: Book[];
     most_read: Book[];
     syafii_books: Book[];
@@ -168,26 +169,70 @@ export function HomePage() {
           </Link>
         ) : (
           data?.continue_reading && (
-            <section className="bg-surface border border-border rounded-xl p-5 shadow-card flex flex-wrap items-center justify-between gap-4">
-              <div className="flex items-center gap-4 min-w-0">
-                <div className="w-16 shrink-0">
-                  <ProceduralBookCover book={data.continue_reading.book} size="sm" />
+            <section className="bg-surface border border-border rounded-xl p-5 shadow-card flex flex-col gap-4">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div className="flex items-center gap-4 min-w-0 flex-1">
+                  <div className="w-16 shrink-0">
+                    <ProceduralBookCover book={data.continue_reading.book} size="sm" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-semibold text-accent m-0">{t(locale, "continueReading")}</p>
+                    <h2 className="text-base font-bold text-text m-0 truncate">{data.continue_reading.book.title_latin}</h2>
+                    <p className="text-xs text-muted m-0 tabular-nums">
+                      Jilid {data.continue_reading.last_volume || 1} · Lembar {data.continue_reading.last_sheet} dari{" "}
+                      {data.continue_reading.book.total_digital_sheets}
+                    </p>
+                    <div className="mt-2 h-1.5 w-full max-w-xs rounded-pill bg-surface-subtle overflow-hidden">
+                      <div
+                        className="h-full bg-accent rounded-pill"
+                        style={{
+                          width: `${Math.min(
+                            100,
+                            Math.max(
+                              4,
+                              Math.round(
+                                (data.continue_reading.last_sheet /
+                                  Math.max(1, data.continue_reading.book.total_digital_sheets)) *
+                                  100
+                              )
+                            )
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
                 </div>
-                <div className="min-w-0">
-                  <p className="text-xs font-semibold text-accent m-0">{t(locale, "continueReading")}</p>
-                  <h2 className="text-base font-bold text-text m-0 truncate">{data.continue_reading.book.title_latin}</h2>
-                  <p className="text-xs text-muted m-0 tabular-nums">
-                    Lembar {data.continue_reading.last_sheet} dari {data.continue_reading.book.total_digital_sheets}
-                  </p>
-                </div>
+                <Link
+                  to={`/teks/${data.continue_reading.book.slug}?sheet=${data.continue_reading.last_sheet}`}
+                  className="h-10 px-5 rounded-pill bg-accent text-on-accent text-sm font-semibold inline-flex items-center gap-2 no-underline hover:bg-accent-hover shrink-0"
+                >
+                  <span>{t(locale, "resumeAction")}</span>
+                  <ArrowRight className="w-4 h-4" aria-hidden="true" />
+                </Link>
               </div>
-              <Link
-                to={`/teks/${data.continue_reading.book.slug}?sheet=${data.continue_reading.last_sheet}`}
-                className="h-10 px-5 rounded-pill bg-accent text-on-accent text-sm font-semibold inline-flex items-center gap-2 no-underline hover:bg-accent-hover"
-              >
-                <span>{t(locale, "resumeAction")}</span>
-                <ArrowRight className="w-4 h-4" aria-hidden="true" />
-              </Link>
+
+              {data.recent_reads && data.recent_reads.length > 1 && (
+                <div className="pt-3 border-t border-border flex flex-col gap-2">
+                  <span className="text-xs font-semibold text-muted">Riwayat terakhir dibaca</span>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    {data.recent_reads.slice(1, 4).map((item) => (
+                      <Link
+                        key={item.book.id}
+                        to={`/teks/${item.book.slug}?sheet=${item.last_sheet}`}
+                        className="rounded-lg border border-border bg-bg/60 px-3 py-2 flex items-center justify-between gap-2 no-underline text-text hover:bg-surface-subtle transition-colors"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold truncate">{item.book.title_latin}</div>
+                          <div className="text-[11px] text-muted tabular-nums">
+                            Jilid {item.last_volume || 1} · Lembar {item.last_sheet}
+                          </div>
+                        </div>
+                        <ArrowRight className="w-3.5 h-3.5 text-accent shrink-0" aria-hidden="true" />
+                      </Link>
+                    ))}
+                  </div>
+                </div>
+              )}
             </section>
           )
         )}

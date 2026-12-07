@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Trash2 } from "lucide-react";
+import { BookOpen, Trash2 } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
 import { AppShell } from "../components/AppShell";
 import { ProceduralBookCover } from "../components/ProceduralBookCover";
@@ -13,7 +13,7 @@ export function CollectionsPage() {
   const navigate = useNavigate();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [items, setItems] = useState<{ book: Book }[]>([]);
+  const [items, setItems] = useState<{ collection: { id: string; last_volume: number; last_page: number }; book: Book }[]>([]);
 
   const load = async () => {
     if (!user) {
@@ -60,22 +60,38 @@ export function CollectionsPage() {
 
         {!loading && items.length > 0 && (
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-4">
-            {items.map(({ book }) => (
-              <div key={book.id} className="bg-surface border border-border rounded-lg p-3 shadow-card flex flex-col gap-2.5">
-                <Link to={`/kitab/${book.slug}`} className="no-underline text-text flex flex-col gap-2">
-                  <ProceduralBookCover book={book} />
-                  <span className="text-sm font-bold line-clamp-2">{book.title_latin}</span>
-                </Link>
-                <button
-                  type="button"
-                  onClick={() => removeItem(book.id)}
-                  className="mt-auto h-8 rounded-pill border border-border text-xs font-semibold text-danger inline-flex items-center justify-center gap-1 hover:bg-danger-surface"
-                >
-                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Hapus</span>
-                </button>
-              </div>
-            ))}
+            {items.map(({ book, collection }) => {
+              const savedSheet = Math.max(1, collection?.last_page || 1);
+              const savedVol = Math.max(1, collection?.last_volume || 1);
+              return (
+                <div key={book.id} className="bg-surface border border-border rounded-lg p-3 shadow-card flex flex-col gap-2.5">
+                  <Link to={`/kitab/${book.slug}`} className="no-underline text-text flex flex-col gap-2">
+                    <ProceduralBookCover book={book} />
+                    <span className="text-sm font-bold line-clamp-2">{book.title_latin}</span>
+                  </Link>
+                  <span className="text-[11px] font-semibold text-muted tabular-nums">
+                    Terakhir: Jilid {savedVol} · Lembar {savedSheet}
+                  </span>
+                  <div className="mt-auto flex flex-col gap-1.5">
+                    <Link
+                      to={`/teks/${book.slug}?sheet=${savedSheet}`}
+                      className="h-8 rounded-pill bg-accent text-on-accent text-xs font-semibold inline-flex items-center justify-center gap-1 no-underline hover:bg-accent-hover"
+                    >
+                      <BookOpen className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Lanjutkan</span>
+                    </Link>
+                    <button
+                      type="button"
+                      onClick={() => removeItem(book.id)}
+                      className="h-8 rounded-pill border border-border text-xs font-semibold text-danger inline-flex items-center justify-center gap-1 hover:bg-danger-surface"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Hapus</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         )}
       </div>

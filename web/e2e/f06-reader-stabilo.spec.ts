@@ -64,6 +64,28 @@ test.describe("F06 Book Reader, Stabilo 5-Color, Makna Mode & Collections", () =
     await page.getByRole("button", { name: "Urung" }).click();
     await expect(page.locator("#sheet-1 p span.stabilo-yellow")).toHaveCount(0);
 
+    // Tutup Stabilo dock, uji Pengaturan baca, Cari ibarat & Simpan terakhir baca pada lembar 2
+    await page.getByRole("button", { name: "Selesai" }).click();
+    await page.getByRole("button", { name: "Pengaturan baca" }).click();
+    const settingsDialog = page.getByRole("dialog", { name: "Pengaturan baca" });
+    await expect(settingsDialog).toBeVisible();
+    await settingsDialog.getByRole("button", { name: "Perbesar huruf" }).click();
+    await settingsDialog.getByRole("button", { name: "Selesai" }).click();
+
+    await page.getByRole("button", { name: "Cari ibarat dalam kitab" }).click();
+    await expect(page.getByPlaceholder(/Ketik ibarat/)).toBeVisible();
+    await page.getByRole("button", { name: "Tutup pencarian ibarat" }).click();
+
+    await page.locator("#sheet-2").getByRole("button", { name: "Simpan posisi" }).click();
+    await expect(page.getByText(/Terakhir baca disimpan:/)).toBeVisible();
+
+    await page.goto("/koleksi");
+    await expect(page.getByText(/Lembar 2/)).toBeVisible();
+    await expect(page.getByRole("link", { name: "Lanjutkan" }).first()).toHaveAttribute("href", "/teks/fathul-qarib?sheet=2");
+
+    await page.goto("/kitab/fathul-qarib");
+    await expect(page.getByRole("button", { name: /Lanjutkan baca \(Lembar 2\)/i })).toBeVisible();
+
     // F06-E1: Makna Reader + PDF.js Canvas + Night mode + Zoom + Menu modal
     await page.goto("/baca/fathul-qarib?t=makna");
     await expect(page.getByText(/Edisi Makna/)).toBeVisible();

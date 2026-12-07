@@ -1,5 +1,23 @@
-import { useEffect, useState } from "react";
-import { ArrowLeft, Check, Copy, List, Search, Sparkles, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowLeft,
+  Bookmark,
+  BookmarkCheck,
+  BookOpen,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Columns2,
+  Copy,
+  List,
+  Moon,
+  RotateCcw,
+  Search,
+  Sparkles,
+  Sun,
+  Type,
+  X,
+} from "lucide-react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { PageJumpModal } from "../components/PageJumpModal";
 import { StabiloDock, StabiloTool } from "../components/StabiloDock";
@@ -23,11 +41,28 @@ interface VolumeEntry {
   chapter_count: number;
 }
 
+function toArabicNumerals(num: number): string {
+  const digits = ["٠", "١", "٢", "٣", "٤", "٥", "٦", "٧", "٨", "٩"];
+  return String(num)
+    .split("")
+    .map((ch) => (ch >= "0" && ch <= "9" ? digits[Number(ch)] : ch))
+    .join("");
+}
+
+function normalizeArabicForSearch(input: string): string {
+  return input
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, "")
+    .replace(/[أإآٱ]/g, "ا")
+    .replace(/ى/g, "ي")
+    .replace(/ة/g, "ه")
+    .trim();
+}
+
 export function TextReaderPage() {
   const { slug } = useParams<{ slug: string }>();
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
-  const { user, preferences, setGateBanner } = useApp();
+  const { user, preferences, theme, toggleTheme, updatePreferences, setGateBanner } = useApp();
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -35,6 +70,13 @@ export function TextReaderPage() {
   const [sheets, setSheets] = useState<BookPage[]>([]);
   const [totalSheets, setTotalSheets] = useState(1);
   const [currentSheet, setCurrentSheet] = useState(Number(searchParams.get("sheet")) || 1);
+  const [savedSheet, setSavedSheet] = useState<number | null>(null);
+  const [savedVolume, setSavedVolume] = useState<number>(1);
+  const [isBookmarked, setIsBookmarked] = useState(false);
+  const [savingProgress, setSavingProgress] = useState(false);
+  const [saveToast, setSaveToast] = useState<string | null>(null);
+  const [resumedBanner, setResumedBanner] = useState<number | null>(null);
+
   const [translations, setTranslations] = useState<Record<number, string>>({});
   const [vocalized, setVocalized] = useState<Record<number, string>>({});
   const [translatingSheet, setTranslatingSheet] = useState<number | null>(null);
@@ -46,6 +88,8 @@ export function TextReaderPage() {
 
   const [jumpOpen, setJumpOpen] = useState(false);
   const [tocOpen, setTocOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [splitTranslation, setSplitTranslation] = useState(false);
   const [tocQuery, setTocQuery] = useState("");
   const [serverVolumes, setServerVolumes] = useState<VolumeEntry[]>([]);
   const [selectedVolume, setSelectedVolume] = useState<number | "all">("all");
@@ -53,9 +97,17 @@ export function TextReaderPage() {
   const [aiChapters, setAiChapters] = useState<ChapterEntry[] | null>(null);
   const [mappingAi, setMappingAi] = useState(false);
   const [mapNotice, setMapNotice] = useState<{ kind: "ok" | "pro"; text: string } | null>(null);
+
   const [dockOpen, setDockOpen] = useState(false);
   const [activeColor, setActiveColor] = useState<StabiloColor>("yellow");
   const [activeTool, setActiveTool] = useState<StabiloTool>("highlight");
+
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [ibaratQuery, setIbaratQuery] = useState("");
+  const [activeMatchIdx, setActiveMatchIdx] = useState(0);
+
+  const [showTopBar, setShowTopBar] = useState(true);
+  const lastScrollY = useRef(0);
 
   useEffect(() => {
     if (!user) {
@@ -67,8 +119,10 @@ export function TextReaderPage() {
     setLoading(true);
     setError(null);
     setSelectedVolume("all");
+    const paramSheet = Number(searchParams.get("sheet")) || undefined;
+
     Promise.all([
-      api.bookSheets(slug, Number(searchParams.get("sheet")) || undefined),
+      api.bookSheets(slug, paramSheet),
       api.highlights(slug, "text"),
     ])
       .then(([bookRes, hlRes]) => {
@@ -79,26 +133,176 @@ export function TextReaderPage() {
         if (bookRes.chapters && bookRes.chapters.length > 0) {
           setServerChapters(bookRes.chapters);
         }
-        setCurrentSheet(Number(searchParams.get("sheet")) || bookRes.current_sheet);
+        const resolvedSheet = paramSheet || bookRes.current_sheet || 1;
+        setCurrentSheet(resolvedSheet);
+        if (bookRes.saved_sheet && bookRes.saved_sheet > 1) {
+          setSavedSheet(bookRes.saved_sheet);
+          const matched = bookRes.sheets.find((s) => s.sheet_number === bookRes.saved_sheet);
+          if (matched) setSavedVolume(matched.volume_number || 1);
+        } else {
+          setSavedSheet(null);
+        }
+        setIsBookmarked(Boolean(bookRes.is_bookmarked));
+        if (resolvedSheet > 1) {
+          setResumedBanner(resolvedSheet);
+        }
         setHighlights(hlRes.highlights);
+
+        const activeMeta = bookRes.sheets.find((s) => s.sheet_number === resolvedSheet);
+        if (resolvedSheet > 1) {
+          try {
+            localStorage.setItem(
+              `perpus_last_read_${slug}`,
+              JSON.stringify({
+                last_sheet: resolvedSheet,
+                last_page: activeMeta?.page_number || resolvedSheet,
+                last_volume: activeMeta?.volume_number || 1,
+                updated_at: Date.now(),
+              })
+            );
+          } catch {
+            // Abaikan error penyimpanan lokal
+          }
+        }
       })
       .catch((e) => setError(e instanceof Error ? e.message : "Gagal memuat lembaran kitab."))
       .finally(() => setLoading(false));
   }, [slug, user?.id]);
 
-  // Catat progres & aktivitas baca berkala setiap pindah lembar
+  // Auto-hide top bar saat scroll turun, tampilkan kembali saat scroll naik
   useEffect(() => {
-    if (!book || !user) return;
-    api
-      .heartbeat({
-        book_id: book.id,
-        delta_seconds: 60,
-        volume: 1,
-        page: currentSheet,
-        sheet: currentSheet,
-      })
-      .catch(() => {});
-  }, [book?.id, currentSheet]);
+    const onScroll = () => {
+      const y = window.scrollY;
+      if (tocOpen || settingsOpen || jumpOpen || searchOpen || dockOpen) {
+        setShowTopBar(true);
+        lastScrollY.current = y;
+        return;
+      }
+      if (y < 72) {
+        setShowTopBar(true);
+      } else if (y > lastScrollY.current + 12) {
+        setShowTopBar(false);
+      } else if (y < lastScrollY.current - 12) {
+        setShowTopBar(true);
+      }
+      lastScrollY.current = y;
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, [tocOpen, settingsOpen, jumpOpen, searchOpen, dockOpen]);
+
+  // Sinkronkan currentSheet saat scroll menyentuh kartu lembar
+  useEffect(() => {
+    if (loading || sheets.length === 0 || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        let bestSheet: number | null = null;
+        let bestRatio = 0;
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const attr = entry.target.getAttribute("data-sheet-number");
+          const num = attr ? Number(attr) : NaN;
+          if (!Number.isNaN(num) && entry.intersectionRatio >= bestRatio) {
+            bestRatio = entry.intersectionRatio;
+            bestSheet = num;
+          }
+        }
+        if (bestSheet !== null) {
+          setCurrentSheet(bestSheet);
+        }
+      },
+      { rootMargin: "-25% 0px -55% 0px", threshold: [0.1, 0.35, 0.65] }
+    );
+    const cards = document.querySelectorAll("[data-sheet-number]");
+    cards.forEach((el) => observer.observe(el));
+    return () => observer.disconnect();
+  }, [loading, sheets]);
+
+  const activePageMeta = useMemo(
+    () => sheets.find((s) => s.sheet_number === currentSheet) || sheets[0] || null,
+    [sheets, currentSheet]
+  );
+
+  // Catat progres & aktivitas baca berkala setiap pindah lembar (terdebounce)
+  useEffect(() => {
+    if (!book || !user || !slug) return;
+    const vol = activePageMeta?.volume_number || 1;
+    const pageNum = activePageMeta?.page_number || currentSheet;
+
+    try {
+      localStorage.setItem(
+        `perpus_last_read_${slug}`,
+        JSON.stringify({
+          last_sheet: currentSheet,
+          last_page: pageNum,
+          last_volume: vol,
+          updated_at: Date.now(),
+        })
+      );
+    } catch {
+      // Abaikan error penyimpanan lokal
+    }
+
+    const timer = window.setTimeout(() => {
+      api
+        .heartbeat({
+          book_id: book.id,
+          delta_seconds: 60,
+          volume: vol,
+          page: pageNum,
+          sheet: currentSheet,
+        })
+        .catch(() => {});
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [book?.id, currentSheet, activePageMeta?.volume_number, activePageMeta?.page_number, user?.id, slug]);
+
+  const handleSaveLastRead = async (targetPage?: BookPage) => {
+    if (!book || !slug) return;
+    const sheetNum = targetPage?.sheet_number || currentSheet;
+    const volNum = targetPage?.volume_number || activePageMeta?.volume_number || 1;
+    const pageNum = targetPage?.page_number || activePageMeta?.page_number || sheetNum;
+
+    setSavingProgress(true);
+    try {
+      await Promise.all([
+        api.saveCollection(book.id, {
+          last_volume: volNum,
+          last_page: sheetNum,
+          last_sheet: sheetNum,
+        }),
+        api.heartbeat({
+          book_id: book.id,
+          delta_seconds: 15,
+          volume: volNum,
+          page: pageNum,
+          sheet: sheetNum,
+        }),
+      ]);
+      try {
+        localStorage.setItem(
+          `perpus_last_read_${slug}`,
+          JSON.stringify({
+            last_sheet: sheetNum,
+            last_page: pageNum,
+            last_volume: volNum,
+            updated_at: Date.now(),
+          })
+        );
+      } catch {
+        // Abaikan error penyimpanan lokal
+      }
+      setSavedSheet(sheetNum);
+      setSavedVolume(volNum);
+      setIsBookmarked(true);
+      setSaveToast(`Terakhir baca disimpan: Jilid ${volNum} · Lembar ${sheetNum}`);
+      window.setTimeout(() => setSaveToast(null), 3200);
+    } catch (e) {
+      setSaveToast(e instanceof Error ? e.message : "Gagal menyimpan posisi baca.");
+    } finally {
+      setSavingProgress(false);
+    }
+  };
 
   const scrollToSheet = async (target: number) => {
     const clamped = Math.max(1, Math.min(totalSheets, target));
@@ -134,7 +338,7 @@ export function TextReaderPage() {
   const handleTranslate = async (sheetNum: number) => {
     if (!slug) return;
     if (user && user.tier !== "pro" && user.role !== "super_admin") {
-      setAiGateNotice("Terjemah & Harakat AI tersedia pada Paket Pro AI. Membaca kitab, daftar isi, Stabilo, dan salin rujukan tetap 100% gratis.");
+      setAiGateNotice("Terjemah & Harakat AI tersedia pada Paket Pro AI. Membaca kitab, daftar isi, Stabilo, simpan terakhir baca, dan salin rujukan tetap 100% gratis.");
       return;
     }
     setAiGateNotice(null);
@@ -166,7 +370,7 @@ export function TextReaderPage() {
   const handleHarakat = async (sheetNum: number) => {
     if (!slug) return;
     if (user && user.tier !== "pro" && user.role !== "super_admin") {
-      setAiGateNotice("Terjemah & Harakat AI tersedia pada Paket Pro AI. Membaca kitab, daftar isi, Stabilo, dan salin rujukan tetap 100% gratis.");
+      setAiGateNotice("Terjemah & Harakat AI tersedia pada Paket Pro AI. Membaca kitab, daftar isi, Stabilo, simpan terakhir baca, dan salin rujukan tetap 100% gratis.");
       return;
     }
     setAiGateNotice(null);
@@ -236,20 +440,23 @@ export function TextReaderPage() {
   const copyIbaratWithCitation = async (page: BookPage) => {
     if (!book) return;
     const text = vocalized[page.sheet_number] || page.content_arabic_raw;
-    const formatted = `${text}\n\n[${book.title_latin}, Juz ${page.volume_number}, Hlm ${page.page_number}]`;
+    const formatted = `${text}\n\n[${book.title_latin}, Jilid ${page.volume_number}, Hlm ${page.page_number}]`;
     await navigator.clipboard.writeText(formatted);
     setCopiedSheet(page.sheet_number);
     setTimeout(() => setCopiedSheet(null), 1800);
   };
 
   useEffect(() => {
-    if (!tocOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setTocOpen(false);
+      if (e.key === "Escape") {
+        setTocOpen(false);
+        setSettingsOpen(false);
+        setSearchOpen(false);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [tocOpen]);
+  }, []);
 
   const handleMapChapters = async () => {
     if (!slug) return;
@@ -284,6 +491,32 @@ export function TextReaderPage() {
     } finally {
       setMappingAi(false);
     }
+  };
+
+  // Pencarian ibarat lokal pada lembaran yang sedang terbuka
+  const normalizedQuery = useMemo(() => normalizeArabicForSearch(ibaratQuery), [ibaratQuery]);
+  const matchedSheetNumbers = useMemo(() => {
+    if (!normalizedQuery) return [];
+    return sheets
+      .filter((p) => {
+        const raw = vocalized[p.sheet_number] || p.content_arabic_raw;
+        return normalizeArabicForSearch(raw).includes(normalizedQuery);
+      })
+      .map((p) => p.sheet_number);
+  }, [sheets, vocalized, normalizedQuery]);
+
+  useEffect(() => {
+    setActiveMatchIdx(0);
+    if (matchedSheetNumbers.length > 0) {
+      scrollToSheet(matchedSheetNumbers[0]);
+    }
+  }, [normalizedQuery]);
+
+  const stepSearchMatch = (dir: -1 | 1) => {
+    if (matchedSheetNumbers.length === 0) return;
+    const next = (activeMatchIdx + dir + matchedSheetNumbers.length) % matchedSheetNumbers.length;
+    setActiveMatchIdx(next);
+    scrollToSheet(matchedSheetNumbers[next]);
   };
 
   const chapterItems: ChapterEntry[] =
@@ -324,46 +557,198 @@ export function TextReaderPage() {
       ? "font-arabic-naskh"
       : "font-arabic-uthmanic";
 
-  const fontSizeRem = (1.375 * (preferences.arabic_font_scale_pct / 100)).toFixed(3);
+  const fontSizeRem = (1.4 * (preferences.arabic_font_scale_pct / 100)).toFixed(3);
   const progressPct = totalSheets > 0 ? Math.min(100, Math.round((currentSheet / totalSheets) * 100)) : 0;
+  const activeVol = activePageMeta?.volume_number || 1;
+  const hasAnyTranslation = splitTranslation && Object.keys(translations).length > 0;
 
   return (
     <div className="min-h-dvh bg-bg text-text pb-28">
-      <div className="sticky top-0 z-20 pt-3 px-4">
-        <header className="liquid-glass max-w-3xl mx-auto h-14 px-4 rounded-xl flex items-center justify-between gap-3">
-          <button
-            type="button"
-            onClick={() => navigate(`/kitab/${slug}`)}
-            aria-label="Kembali ke detail kitab"
-            className="h-9 px-3 rounded-pill hover:bg-surface-subtle text-sm font-semibold inline-flex items-center gap-1.5"
-          >
-            <ArrowLeft className="w-4 h-4" aria-hidden="true" />
-            <span>Kembali</span>
-          </button>
-          <span className="text-sm font-bold truncate">{book?.title_latin || "Pembaca Kitab"}</span>
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => setTocOpen(true)}
-              aria-label="Daftar isi pasal"
-              className="h-9 px-3 rounded-pill bg-surface border border-border text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-surface-subtle"
-            >
-              <List className="w-3.5 h-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">Daftar isi</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setJumpOpen(true)}
-              className="h-9 px-3 rounded-pill bg-surface border border-border text-xs font-bold tabular-nums"
-            >
-              {currentSheet} / {totalSheets}
-            </button>
+      <div
+        className={`sticky top-0 z-30 pt-3 px-4 transition-all duration-200 ${
+          showTopBar ? "translate-y-0 opacity-100" : "-translate-y-full opacity-0 pointer-events-none"
+        }`}
+      >
+        <header className="liquid-glass-strong max-w-4xl mx-auto px-3 sm:px-4 py-2 rounded-xl border border-border flex flex-col gap-2">
+          <div className="flex items-center justify-between gap-2 min-h-[2.75rem]">
+            <div className="flex items-center gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={() => navigate(`/kitab/${slug}`)}
+                aria-label="Kembali ke detail kitab"
+                className="h-9 px-2.5 sm:px-3 rounded-pill hover:bg-surface-subtle text-sm font-semibold inline-flex items-center gap-1.5 shrink-0"
+              >
+                <ArrowLeft className="w-4 h-4" aria-hidden="true" />
+                <span className="hidden sm:inline">Kembali</span>
+              </button>
+              <div className="min-w-0">
+                <div className="text-sm font-bold text-text truncate">
+                  {book?.title_latin || "Pembaca Kitab"}
+                </div>
+                <div className="text-[11px] text-muted tabular-nums truncate">
+                  {totalSheets} lembar
+                  {book && book.total_volumes > 1 ? ` · Jilid ${activeVol}` : ""}
+                  {savedSheet ? ` · Tersimpan Lbr ${savedSheet}` : ""}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleSaveLastRead()}
+                disabled={savingProgress || loading || !book}
+                aria-label="Simpan terakhir baca"
+                title="Simpan posisi terakhir baca"
+                className={`h-9 px-2.5 sm:px-3 rounded-pill border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
+                  savedSheet === currentSheet
+                    ? "bg-success-surface border-success text-success"
+                    : "bg-surface border-border text-text hover:bg-surface-subtle"
+                }`}
+              >
+                {savedSheet === currentSheet ? (
+                  <BookmarkCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                ) : (
+                  <Bookmark className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+                <span className="hidden md:inline">
+                  {savedSheet === currentSheet ? "Tersimpan" : "Simpan baca"}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSearchOpen((v) => !v)}
+                aria-label="Cari ibarat dalam kitab"
+                aria-expanded={searchOpen}
+                className={`w-9 h-9 rounded-pill border inline-flex items-center justify-center transition-colors ${
+                  searchOpen
+                    ? "bg-accent text-on-accent border-accent"
+                    : "bg-surface border-border text-text hover:bg-surface-subtle"
+                }`}
+              >
+                <Search className="w-4 h-4" aria-hidden="true" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(true)}
+                aria-label="Pengaturan baca"
+                className={`w-9 h-9 rounded-pill border inline-flex items-center justify-center transition-colors ${
+                  settingsOpen
+                    ? "bg-accent text-on-accent border-accent"
+                    : "bg-surface border-border text-text hover:bg-surface-subtle"
+                }`}
+              >
+                <Type className="w-4 h-4" aria-hidden="true" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setTocOpen(true)}
+                aria-label="Daftar isi pasal"
+                className="h-9 px-3 rounded-pill bg-accent text-on-accent text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-accent-hover"
+              >
+                <List className="w-3.5 h-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">Daftar isi</span>
+              </button>
+            </div>
           </div>
+
+          {searchOpen && (
+            <div className="pt-2 border-t border-border flex flex-wrap items-center gap-2">
+              <div className="relative flex-1 min-w-[180px]">
+                <Search className="w-3.5 h-3.5 text-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
+                <input
+                  type="search"
+                  dir="rtl"
+                  value={ibaratQuery}
+                  onChange={(e) => setIbaratQuery(e.target.value)}
+                  placeholder="Ketik ibarat (huruf Arab) pada lembaran ini..."
+                  aria-label="Ketik ibarat huruf Arab"
+                  className="w-full h-9 pl-9 pr-3 rounded-pill border border-border-input bg-surface text-sm text-text placeholder:text-muted"
+                />
+              </div>
+              <div className="flex items-center gap-1 text-xs text-muted tabular-nums">
+                <span>
+                  {matchedSheetNumbers.length > 0
+                    ? `${activeMatchIdx + 1}/${matchedSheetNumbers.length} lembar`
+                    : ibaratQuery.trim()
+                    ? "0 hasil"
+                    : "Cari teks Arab"}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => stepSearchMatch(-1)}
+                  disabled={matchedSheetNumbers.length === 0}
+                  aria-label="Hasil sebelumnya"
+                  className="w-8 h-8 rounded-pill border border-border bg-surface text-text inline-flex items-center justify-center disabled:opacity-40 hover:bg-surface-subtle"
+                >
+                  <ChevronUp className="w-4 h-4" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => stepSearchMatch(1)}
+                  disabled={matchedSheetNumbers.length === 0}
+                  aria-label="Hasil berikutnya"
+                  className="w-8 h-8 rounded-pill border border-border bg-surface text-text inline-flex items-center justify-center disabled:opacity-40 hover:bg-surface-subtle"
+                >
+                  <ChevronDown className="w-4 h-4" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSearchOpen(false)}
+                  aria-label="Tutup pencarian ibarat"
+                  className="w-8 h-8 rounded-pill hover:bg-surface-subtle inline-flex items-center justify-center"
+                >
+                  <X className="w-4 h-4" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          )}
         </header>
       </div>
 
-      <main className="max-w-3xl mx-auto px-4 pt-6 flex flex-col gap-6">
+      <main className={`${hasAnyTranslation ? "max-w-5xl" : "max-w-3xl"} mx-auto px-4 pt-5 flex flex-col gap-6 transition-all`}>
         {error && <ErrorBanner message={error} />}
+
+        {saveToast && (
+          <div
+            role="status"
+            className="rounded-xl border border-success bg-success-surface px-4 py-2.5 text-xs font-semibold text-success flex items-center justify-between gap-2 shadow-card"
+          >
+            <span className="inline-flex items-center gap-2">
+              <BookmarkCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>{saveToast}</span>
+            </span>
+            <Link to="/koleksi" className="underline font-bold whitespace-nowrap text-success">
+              Lihat Koleksi
+            </Link>
+          </div>
+        )}
+
+        {resumedBanner && !saveToast && (
+          <div
+            role="status"
+            className="rounded-xl border border-border bg-surface px-4 py-2.5 text-xs text-text flex items-center justify-between gap-2 shadow-card"
+          >
+            <span className="inline-flex items-center gap-2">
+              <BookOpen className="w-4 h-4 text-accent shrink-0" aria-hidden="true" />
+              <span>
+                Melanjutkan terakhir baca dari <strong>Lembar {resumedBanner}</strong>.
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setResumedBanner(null)}
+              aria-label="Tutup info lanjutkan baca"
+              className="w-6 h-6 rounded-pill hover:bg-surface-subtle inline-flex items-center justify-center text-muted"
+            >
+              <X className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
         {aiGateNotice && (
           <div role="status" className="rounded-xl border border-border bg-gold-surface px-4 py-3 text-xs text-text flex flex-wrap items-center justify-between gap-2">
             <span>{aiGateNotice}</span>
@@ -372,66 +757,151 @@ export function TextReaderPage() {
             </Link>
           </div>
         )}
+
         {loading && <SkeletonGrid count={2} />}
 
         {dockOpen && (
-          <div role="status" className="liquid-glass-strong rounded-xl px-4 py-2.5 text-xs font-semibold text-text text-center">
+          <div role="status" className="liquid-glass-strong rounded-xl px-4 py-2.5 text-xs font-semibold text-text text-center border border-border">
             Ketuk kalimat pada lembaran kitab untuk menandai dengan Stabilo atau pilih Hapus untuk membersihkan sorotan.
           </div>
         )}
 
+        {/* Lembar Sampul Khas Perpus Islam (di luar #sheet-1 agar E2E Stabilo pada #sheet-1 p span tetap presisi) */}
+        {!loading && book && sheets[0]?.sheet_number === 1 && (
+          <section
+            aria-label="Sampul kitab"
+            className="relative overflow-hidden rounded-xl border border-gold/40 bg-accent text-on-accent p-7 sm:p-10 shadow-card text-center flex flex-col items-center gap-4"
+          >
+            <div className="w-full max-w-md border border-on-accent/25 rounded-lg px-5 py-7 flex flex-col items-center gap-3 bg-accent-hover/35">
+              <p lang="ar" dir="rtl" className="font-arabic-uthmanic text-lg text-on-accent/90 m-0">
+                بِسْمِ اللّٰهِ الرَّحْمٰنِ الرَّحِيْمِ
+              </p>
+              <div className="w-24 h-px bg-on-accent/35" aria-hidden="true" />
+              <h1 lang="ar" dir="rtl" className="font-arabic-uthmanic text-2xl sm:text-3xl font-bold text-on-accent m-0 leading-relaxed">
+                {book.title_arabic}
+              </h1>
+              <p className="text-xs sm:text-sm text-on-accent/90 font-semibold m-0">
+                {book.author_name}
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-2 text-[11px] font-semibold">
+                <span className="px-3 py-1 rounded-pill bg-on-accent/15 text-on-accent">
+                  {book.fan_name}
+                </span>
+                <span className="px-3 py-1 rounded-pill bg-on-accent/15 text-on-accent tabular-nums">
+                  {book.total_volumes} Jilid · {totalSheets} Lembar
+                </span>
+              </div>
+            </div>
+            <span className="text-[11px] tracking-wide uppercase text-on-accent/75 font-semibold">
+              Perpus Islam · Khazanah Turats Digital
+            </span>
+          </section>
+        )}
+
         {!loading &&
           sheets.map((page) => {
+            const useCachedHarakat =
+              preferences.prefer_harakat && Boolean(page.content_with_harakat_cached);
             const arabicText =
               vocalized[page.sheet_number] ||
-              (preferences.prefer_harakat && page.content_with_harakat_cached
-                ? page.content_with_harakat_cached
-                : page.content_arabic_raw);
+              (useCachedHarakat ? page.content_with_harakat_cached : page.content_arabic_raw);
             const sentences = arabicText.split("،").filter((s) => s.trim().length > 0);
+            const isSheetSaved = savedSheet === page.sheet_number;
+            const hasSearchMatch =
+              Boolean(normalizedQuery) &&
+              normalizeArabicForSearch(arabicText).includes(normalizedQuery);
+            const hasTrans = Boolean(translations[page.sheet_number]);
+            const showSplitCard = splitTranslation && hasTrans;
 
             return (
               <article
                 id={`sheet-${page.sheet_number}`}
+                data-sheet-number={page.sheet_number}
                 key={page.id}
                 onMouseEnter={() => setCurrentSheet(page.sheet_number)}
-                className="bg-paper-reader border border-border rounded-xl p-6 sm:p-8 shadow-card flex flex-col gap-5"
+                className={`bg-paper-reader border rounded-xl p-6 sm:p-9 shadow-card flex flex-col gap-5 transition-colors ${
+                  hasSearchMatch
+                    ? "border-gold ring-2 ring-gold/30"
+                    : isSheetSaved
+                    ? "border-accent/60"
+                    : "border-border"
+                }`}
               >
-                <div className="flex items-center justify-between gap-2 pb-3 border-b border-border text-xs text-muted font-arabic-uthmanic">
-                  <span lang="ar" dir="rtl">{page.chapter_title}</span>
-                  <span lang="ar" dir="rtl">{book?.title_arabic}</span>
+                {/* Header berjalan tiap lembar */}
+                <div className="flex items-center justify-between gap-3 pb-3 border-b border-gold/25 text-xs text-muted">
+                  <span
+                    lang={/[\u0600-\u06FF]/.test(page.chapter_title) ? "ar" : "id"}
+                    dir={/[\u0600-\u06FF]/.test(page.chapter_title) ? "rtl" : "ltr"}
+                    className="font-arabic-uthmanic truncate"
+                  >
+                    {page.chapter_title}
+                  </span>
+                  <span lang="ar" dir="rtl" className="font-arabic-uthmanic shrink-0 text-gold">
+                    {book?.title_arabic}
+                  </span>
                 </div>
 
-                <p
-                  lang="ar"
-                  dir="rtl"
-                  style={{ fontSize: `${fontSizeRem}rem`, lineHeight: 2.2 }}
-                  className={`${fontClass} text-text m-0 text-right`}
-                >
-                  {sentences.map((seg, idx) => {
-                    const hl = highlights.find(
-                      (h) =>
-                        h.page_or_sheet_number === page.sheet_number &&
-                        (h.selection_payload as { sentenceIdx?: number }).sentenceIdx === idx
-                    );
-                    const colorCls = hl ? `stabilo-${hl.color}` : "";
-                    return (
-                      <span
-                        key={idx}
-                        onClick={() => handleWordOrSentenceClick(page.sheet_number, idx)}
-                        className={`${colorCls} ${dockOpen ? "cursor-pointer rounded-sm px-0.5" : ""}`}
-                      >
-                        {seg}
-                        {idx < sentences.length - 1 ? "،" : ""}
-                      </span>
-                    );
-                  })}
-                </p>
-
-                {translations[page.sheet_number] && (
-                  <div className="bg-surface border border-border rounded-lg p-4 text-sm text-text leading-relaxed">
-                    {translations[page.sheet_number]}
+                {/* Isi Arab + Terjemah (Inline atau Split Berdampingan di Desktop) */}
+                <div className={showSplitCard ? "grid grid-cols-1 lg:grid-cols-2 gap-6 items-start" : "flex flex-col gap-4"}>
+                  <div className="flex flex-col gap-2">
+                    <p
+                      lang="ar"
+                      dir="rtl"
+                      style={{ fontSize: `${fontSizeRem}rem`, lineHeight: 2.25 }}
+                      className={`${fontClass} text-text m-0 text-right`}
+                    >
+                      {sentences.map((seg, idx) => {
+                        const hl = highlights.find(
+                          (h) =>
+                            h.page_or_sheet_number === page.sheet_number &&
+                            (h.selection_payload as { sentenceIdx?: number }).sentenceIdx === idx
+                        );
+                        const colorCls = hl ? `stabilo-${hl.color}` : "";
+                        const matchSeg =
+                          normalizedQuery &&
+                          normalizeArabicForSearch(seg).includes(normalizedQuery);
+                        return (
+                          <span
+                            key={idx}
+                            onClick={() => handleWordOrSentenceClick(page.sheet_number, idx)}
+                            className={`${colorCls} ${
+                              matchSeg && !colorCls ? "bg-gold-surface ring-1 ring-gold/50 rounded-sm px-0.5" : ""
+                            } ${dockOpen ? "cursor-pointer rounded-sm px-0.5" : ""}`}
+                          >
+                            {seg}
+                            {idx < sentences.length - 1 ? "،" : ""}
+                          </span>
+                        );
+                      })}
+                    </p>
+                    {vocalized[page.sheet_number] && (
+                      <p className="text-[11px] text-muted text-right m-0">
+                        Harakat AI · samakan dengan cetakan asli atau bimbingan guru
+                      </p>
+                    )}
                   </div>
-                )}
+
+                  {hasTrans && (
+                    <div className="bg-surface border border-border rounded-lg p-4 flex flex-col gap-2">
+                      <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-accent uppercase tracking-wide">
+                        <span>Terjemahan Indonesia</span>
+                        <button
+                          type="button"
+                          onClick={() => handleTranslate(page.sheet_number)}
+                          className="text-muted hover:text-text font-semibold normal-case"
+                        >
+                          Sembunyikan
+                        </button>
+                      </div>
+                      <p className="text-sm text-text leading-relaxed m-0 whitespace-pre-line">
+                        {translations[page.sheet_number]}
+                      </p>
+                      <p className="text-[11px] text-muted m-0">
+                        Terjemahan otomatis AI · rujuk teks Arab aslinya untuk ketepatan makna.
+                      </p>
+                    </div>
+                  )}
+                </div>
 
                 {sheetNotice[page.sheet_number] && (
                   <div
@@ -452,45 +922,80 @@ export function TextReaderPage() {
                   </div>
                 )}
 
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-border">
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      disabled={translatingSheet === page.sheet_number}
-                      onClick={() => handleTranslate(page.sheet_number)}
-                      className="h-9 px-3.5 rounded-pill border border-border bg-surface text-xs font-semibold text-text hover:bg-surface-subtle disabled:opacity-60"
-                    >
-                      {translatingSheet === page.sheet_number
-                        ? "Menerjemahkan..."
-                        : translations[page.sheet_number]
-                        ? "Sembunyikan terjemah"
-                        : "Terjemahkan"}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={vocalizingSheet === page.sheet_number}
-                      onClick={() => handleHarakat(page.sheet_number)}
-                      className="h-9 px-3.5 rounded-pill border border-border bg-surface text-xs font-semibold text-text hover:bg-surface-subtle disabled:opacity-60"
-                    >
-                      {vocalizingSheet === page.sheet_number
-                        ? "Memberi harakat..."
-                        : vocalized[page.sheet_number]
-                        ? "Teks asli"
-                        : "Beri harakat"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => copyIbaratWithCitation(page)}
-                      className="h-9 px-3.5 rounded-pill border border-border bg-surface text-xs font-semibold text-text inline-flex items-center gap-1.5 hover:bg-surface-subtle"
-                    >
-                      {copiedSheet === page.sheet_number ? <Check className="w-3.5 h-3.5 text-success" /> : <Copy className="w-3.5 h-3.5" />}
-                      <span>{copiedSheet === page.sheet_number ? "Tersalin" : "Salin rujukan"}</span>
-                    </button>
+                {/* Kaki kartu ringkas dengan nomor cetak di tengah + tombol aksi rapi */}
+                <div className="pt-3 border-t border-gold/20 flex flex-col gap-3">
+                  <div className="flex items-center justify-center gap-3 text-xs text-muted tabular-nums">
+                    <span className="font-arabic-uthmanic text-sm text-gold" dir="rtl">
+                      ـ {toArabicNumerals(page.page_number)} ـ
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      Jilid {page.volume_number} · Hlm {page.page_number} · Lembar {page.sheet_number}
+                    </span>
                   </div>
 
-                  <span className="text-xs text-muted tabular-nums">
-                    Jilid {page.volume_number} · Hlm {page.page_number} · Lembar {page.sheet_number}
-                  </span>
+                  <div className="flex flex-wrap items-center justify-center sm:justify-between gap-2">
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        disabled={translatingSheet === page.sheet_number}
+                        onClick={() => handleTranslate(page.sheet_number)}
+                        className="h-9 px-3.5 rounded-pill border border-border bg-surface text-xs font-semibold text-text hover:bg-surface-subtle disabled:opacity-60"
+                      >
+                        {translatingSheet === page.sheet_number
+                          ? "Menerjemahkan..."
+                          : translations[page.sheet_number]
+                          ? "Sembunyikan terjemah"
+                          : "Terjemahkan"}
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={vocalizingSheet === page.sheet_number}
+                        onClick={() => handleHarakat(page.sheet_number)}
+                        className="h-9 px-3.5 rounded-pill border border-border bg-surface text-xs font-semibold text-text hover:bg-surface-subtle disabled:opacity-60"
+                      >
+                        {vocalizingSheet === page.sheet_number
+                          ? "Memberi harakat..."
+                          : vocalized[page.sheet_number]
+                          ? "Teks asli"
+                          : "Beri harakat"}
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        disabled={savingProgress}
+                        onClick={() => handleSaveLastRead(page)}
+                        className={`h-9 px-3.5 rounded-pill border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
+                          isSheetSaved
+                            ? "bg-success-surface border-success text-success"
+                            : "bg-surface border-border text-text hover:bg-surface-subtle"
+                        }`}
+                      >
+                        {isSheetSaved ? (
+                          <BookmarkCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                        ) : (
+                          <Bookmark className="w-3.5 h-3.5" aria-hidden="true" />
+                        )}
+                        <span>{isSheetSaved ? "Posisi tersimpan" : "Simpan posisi"}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => copyIbaratWithCitation(page)}
+                        className="h-9 px-3.5 rounded-pill border border-border bg-surface text-xs font-semibold text-text inline-flex items-center gap-1.5 hover:bg-surface-subtle"
+                      >
+                        {copiedSheet === page.sheet_number ? (
+                          <Check className="w-3.5 h-3.5 text-success" aria-hidden="true" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                        )}
+                        <span>{copiedSheet === page.sheet_number ? "Tersalin" : "Salin rujukan"}</span>
+                      </button>
+                    </div>
+                  </div>
                 </div>
               </article>
             );
@@ -521,6 +1026,20 @@ export function TextReaderPage() {
         )}
       </main>
 
+      {/* Pil kapsul melayang di tengah bawah untuk posisi lembar & lompat cepat */}
+      {!dockOpen && (
+        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-30">
+          <button
+            type="button"
+            onClick={() => setJumpOpen(true)}
+            aria-label={`Lembar ${currentSheet} / ${totalSheets}, ketuk untuk pergi ke lembar`}
+            className="h-10 px-5 rounded-pill bg-accent text-on-accent text-xs font-bold tabular-nums shadow-glass-float hover:bg-accent-hover transition-colors"
+          >
+            {currentSheet} / {totalSheets}
+          </button>
+        </div>
+      )}
+
       <div className="fixed bottom-0 inset-x-0 h-1 bg-surface-subtle z-30" aria-hidden="true">
         <div style={{ width: `${progressPct}%` }} className="h-full bg-accent transition-transform" />
       </div>
@@ -545,6 +1064,211 @@ export function TextReaderPage() {
         onClose={() => setJumpOpen(false)}
       />
 
+      {/* Modal Pengaturan Baca di Dalam Reader */}
+      {settingsOpen && (
+        <div
+          className="fixed inset-0 z-[60] bg-text/40 flex items-center justify-center p-4"
+          onClick={() => setSettingsOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Pengaturan baca"
+            onClick={(e) => e.stopPropagation()}
+            className="liquid-glass-strong w-full max-w-lg rounded-xl bg-surface text-text border border-border shadow-pop overflow-hidden flex flex-col max-h-[90dvh]"
+          >
+            <div className="px-5 py-4 border-b border-border flex items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-bold text-text m-0">Pengaturan baca</h2>
+                <p className="text-xs text-muted m-0">Berlaku otomatis untuk seluruh kitab teks.</p>
+              </div>
+              <button
+                type="button"
+                aria-label="Tutup pengaturan baca"
+                onClick={() => setSettingsOpen(false)}
+                className="w-9 h-9 rounded-pill hover:bg-surface-subtle flex items-center justify-center"
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto flex flex-col gap-5">
+              {/* Pratinjau teks Arab langsung */}
+              <div className="rounded-lg border border-gold/30 bg-gold-surface px-4 py-4 text-center">
+                <p
+                  lang="ar"
+                  dir="rtl"
+                  style={{ fontSize: `${fontSizeRem}rem`, lineHeight: 2 }}
+                  className={`${fontClass} text-text m-0`}
+                >
+                  {preferences.prefer_harakat
+                    ? "بِسْمِ اللّٰهِ الرَّحْمٰنِ الرَّحِيْمِ · اَلْحَمْدُ لِلّٰهِ رَبِّ الْعَالَمِيْنَ"
+                    : "بسم الله الرحمن الرحيم · الحمد لله رب العالمين"}
+                </p>
+              </div>
+
+              {/* Ukuran huruf */}
+              <div className="flex flex-col gap-2">
+                <div className="flex items-center justify-between text-xs font-bold text-text">
+                  <span>Ukuran huruf Arab</span>
+                  <span className="tabular-nums text-accent">{preferences.arabic_font_scale_pct}%</span>
+                </div>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    aria-label="Perkecil huruf"
+                    onClick={() =>
+                      updatePreferences({
+                        arabic_font_scale_pct: Math.max(80, preferences.arabic_font_scale_pct - 10),
+                      })
+                    }
+                    className="h-9 px-3 rounded-pill border border-border bg-surface text-xs font-bold hover:bg-surface-subtle"
+                  >
+                    A−
+                  </button>
+                  <input
+                    type="range"
+                    min={80}
+                    max={160}
+                    step={5}
+                    aria-label="Skala ukuran huruf Arab"
+                    value={preferences.arabic_font_scale_pct}
+                    onChange={(e) =>
+                      updatePreferences({ arabic_font_scale_pct: Number(e.target.value) })
+                    }
+                    className="flex-1 accent-[var(--color-accent)]"
+                  />
+                  <button
+                    type="button"
+                    aria-label="Perbesar huruf"
+                    onClick={() =>
+                      updatePreferences({
+                        arabic_font_scale_pct: Math.min(160, preferences.arabic_font_scale_pct + 10),
+                      })
+                    }
+                    className="h-9 px-3 rounded-pill border border-border bg-surface text-xs font-bold hover:bg-surface-subtle"
+                  >
+                    A+
+                  </button>
+                </div>
+              </div>
+
+              {/* Jenis huruf Arab */}
+              <div className="flex flex-col gap-2">
+                <span className="text-xs font-bold text-text">Jenis huruf Arab</span>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {[
+                    { id: "uthmanic" as const, label: "Uthmanic", sample: "قرآن" },
+                    { id: "amiri" as const, label: "Amiri", sample: "فقه" },
+                    { id: "scheherazade" as const, label: "Scheherazade", sample: "حديث" },
+                    { id: "naskh" as const, label: "Naskh", sample: "أصول" },
+                  ].map((font) => {
+                    const active = preferences.arabic_font_family === font.id;
+                    return (
+                      <button
+                        key={font.id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => updatePreferences({ arabic_font_family: font.id })}
+                        className={`rounded-lg border p-2.5 text-center flex flex-col items-center gap-1 transition-colors ${
+                          active
+                            ? "bg-accent text-on-accent border-accent"
+                            : "bg-surface text-text border-border hover:bg-surface-subtle"
+                        }`}
+                      >
+                        <span lang="ar" dir="rtl" className="text-base font-bold">
+                          {font.sample}
+                        </span>
+                        <span className="text-[11px] font-semibold">{font.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Tampilkan harakat bila tersedia */}
+              <div className="flex flex-col gap-2">
+                <span className="text-xs font-bold text-text">Tampilan harakat bawaan</span>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    aria-pressed={preferences.prefer_harakat}
+                    onClick={() => updatePreferences({ prefer_harakat: true })}
+                    className={`h-10 rounded-pill border text-xs font-semibold ${
+                      preferences.prefer_harakat
+                        ? "bg-accent text-on-accent border-accent"
+                        : "bg-surface text-text border-border hover:bg-surface-subtle"
+                    }`}
+                  >
+                    Dengan harakat (بَ)
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={!preferences.prefer_harakat}
+                    onClick={() => updatePreferences({ prefer_harakat: false })}
+                    className={`h-10 rounded-pill border text-xs font-semibold ${
+                      !preferences.prefer_harakat
+                        ? "bg-accent text-on-accent border-accent"
+                        : "bg-surface text-text border-border hover:bg-surface-subtle"
+                    }`}
+                  >
+                    Tanpa harakat (ب)
+                  </button>
+                </div>
+              </div>
+
+              {/* Mode malam & Tata letak terjemah */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  aria-pressed={theme === "dark"}
+                  onClick={toggleTheme}
+                  className="h-11 px-4 rounded-lg border border-border bg-surface text-xs font-semibold text-text flex items-center justify-between gap-2 hover:bg-surface-subtle"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    {theme === "dark" ? <Sun className="w-4 h-4 text-gold" /> : <Moon className="w-4 h-4 text-accent" />}
+                    <span>Mode malam</span>
+                  </span>
+                  <span className="text-accent font-bold">{theme === "dark" ? "Aktif" : "Mati"}</span>
+                </button>
+
+                <button
+                  type="button"
+                  aria-pressed={splitTranslation}
+                  onClick={() => setSplitTranslation((v) => !v)}
+                  className="h-11 px-4 rounded-lg border border-border bg-surface text-xs font-semibold text-text flex items-center justify-between gap-2 hover:bg-surface-subtle"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Columns2 className="w-4 h-4 text-accent" aria-hidden="true" />
+                    <span>Terjemah sejajar</span>
+                  </span>
+                  <span className="text-accent font-bold">{splitTranslation ? "Sejajar" : "Inline"}</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-border bg-surface flex items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={() => updatePreferences({ reset: true })}
+                className="h-9 px-3 rounded-pill text-xs font-semibold text-danger inline-flex items-center gap-1.5 hover:bg-danger-surface"
+              >
+                <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Kembalikan ke bawaan</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(false)}
+                className="h-10 px-6 rounded-pill bg-accent text-on-accent text-xs font-semibold hover:bg-accent-hover"
+              >
+                Selesai
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Drawer Daftar Isi Jilid & Bab */}
       {tocOpen && (
         <div
           className="fixed inset-0 z-[60] bg-text/30 flex justify-end"

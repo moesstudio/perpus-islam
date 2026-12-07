@@ -183,6 +183,7 @@ export const api = {
     request<{
       stats: { total_books: number; total_authors: number; total_fans: number; total_pages: number };
       continue_reading: { book: Book; last_volume: number; last_page: number; last_sheet: number } | null;
+      recent_reads?: { book: Book; last_volume: number; last_page: number; last_sheet: number; updated_at?: string }[];
       free_books: Book[];
       most_read: Book[];
       syafii_books: Book[];
@@ -202,7 +203,14 @@ export const api = {
   },
 
   bookDetail: (slug: string) =>
-    request<{ book: Book; author: Author; fan: Fan; is_bookmarked: boolean; recommendations: Book[] }>(`/api/v1/books/${encodeURIComponent(slug)}`),
+    request<{
+      book: Book;
+      author: Author;
+      fan: Fan;
+      is_bookmarked: boolean;
+      last_read?: { last_volume: number; last_page: number; last_sheet: number } | null;
+      recommendations: Book[];
+    }>(`/api/v1/books/${encodeURIComponent(slug)}`),
 
   createBookRequest: (payload: { requested_title: string; requested_author?: string; notes?: string }) =>
     request<{ id: string; status: string }>("/api/v1/book-requests", { method: "POST", body: JSON.stringify(payload) }),
@@ -260,6 +268,8 @@ export const api = {
       book: Book;
       total_sheets: number;
       current_sheet: number;
+      saved_sheet?: number;
+      is_bookmarked?: boolean;
       sheets: BookPage[];
       volumes?: { volume: number; label: string; start_sheet: number; end_sheet: number; chapter_count: number }[];
       chapters?: { title: string; volume?: number; sheet: number; end_sheet?: number; page: number }[];
@@ -309,8 +319,11 @@ export const api = {
 
   collections: () =>
     request<{ items: { collection: { id: string; last_volume: number; last_page: number }; book: Book }[] }>("/api/v1/collections"),
-  saveCollection: (bookId: string) =>
-    request<{ saved: boolean }>(`/api/v1/collections/${encodeURIComponent(bookId)}`, { method: "POST", body: JSON.stringify({}) }),
+  saveCollection: (bookId: string, position?: { last_volume?: number; last_page?: number; last_sheet?: number }) =>
+    request<{ saved: boolean; last_volume?: number; last_page?: number; last_sheet?: number }>(
+      `/api/v1/collections/${encodeURIComponent(bookId)}`,
+      { method: "POST", body: JSON.stringify(position ?? {}) }
+    ),
   removeCollection: (bookId: string) =>
     request<{ saved: boolean }>(`/api/v1/collections/${encodeURIComponent(bookId)}`, { method: "DELETE" }),
 

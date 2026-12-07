@@ -18,6 +18,7 @@ export function BookDetailPage() {
   const [author, setAuthor] = useState<Author | null>(null);
   const [fan, setFan] = useState<Fan | null>(null);
   const [bookmarked, setBookmarked] = useState(false);
+  const [lastRead, setLastRead] = useState<{ last_volume: number; last_page: number; last_sheet: number } | null>(null);
   const [recs, setRecs] = useState<Book[]>([]);
   const [dlMessage, setDlMessage] = useState<string | null>(null);
 
@@ -25,6 +26,23 @@ export function BookDetailPage() {
     if (!slug) return;
     setLoading(true);
     setError(null);
+    let localLast: { last_volume: number; last_page: number; last_sheet: number } | null = null;
+    try {
+      const raw = localStorage.getItem(`perpus_last_read_${slug}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed.last_sheet === "number" && parsed.last_sheet > 0) {
+          localLast = {
+            last_volume: Number(parsed.last_volume) || 1,
+            last_page: Number(parsed.last_page) || parsed.last_sheet,
+            last_sheet: Number(parsed.last_sheet),
+          };
+        }
+      }
+    } catch {
+      // Abaikan localStorage yang tidak valid
+    }
+
     api
       .bookDetail(slug)
       .then((res) => {
@@ -32,6 +50,7 @@ export function BookDetailPage() {
         setAuthor(res.author);
         setFan(res.fan);
         setBookmarked(res.is_bookmarked);
+        setLastRead(res.last_read ?? localLast);
         setRecs(res.recommendations);
       })
       .catch((e) => setError(e instanceof Error ? e.message : "Kitab tidak ditemukan."))
@@ -120,13 +139,28 @@ export function BookDetailPage() {
             </div>
 
             <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
+              {lastRead && lastRead.last_sheet > 1 && (
+                <button
+                  type="button"
+                  onClick={() => requireAuthOr(() => navigate(`/teks/${book.slug}?sheet=${lastRead.last_sheet}`))}
+                  className="h-11 px-5 rounded-pill bg-accent text-on-accent text-sm font-semibold inline-flex items-center gap-2 hover:bg-accent-hover shadow-card"
+                >
+                  <BookOpen className="w-4 h-4" aria-hidden="true" />
+                  <span>Lanjutkan baca (Lembar {lastRead.last_sheet})</span>
+                </button>
+              )}
+
               <button
                 type="button"
-                onClick={() => requireAuthOr(() => navigate(`/teks/${book.slug}`))}
-                className="h-11 px-5 rounded-pill bg-accent text-on-accent text-sm font-semibold inline-flex items-center gap-2 hover:bg-accent-hover"
+                onClick={() => requireAuthOr(() => navigate(`/teks/${book.slug}${lastRead && lastRead.last_sheet > 1 ? "?sheet=1" : ""}`))}
+                className={`h-11 px-5 rounded-pill text-sm font-semibold inline-flex items-center gap-2 ${
+                  lastRead && lastRead.last_sheet > 1
+                    ? "border border-border-input text-text hover:bg-surface-subtle"
+                    : "bg-accent text-on-accent hover:bg-accent-hover"
+                }`}
               >
                 <BookOpen className="w-4 h-4" aria-hidden="true" />
-                <span>Baca teks Arab</span>
+                <span>{lastRead && lastRead.last_sheet > 1 ? "Baca dari awal" : "Baca teks Arab"}</span>
               </button>
 
               {book.has_makna && (
