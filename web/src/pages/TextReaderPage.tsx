@@ -253,6 +253,15 @@ export function TextReaderPage() {
     }
   });
   const [activeSpreadIdx, setActiveSpreadIdx] = useState(0);
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1024
+  );
+
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener("resize", onResize, { passive: true });
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
   const [tocQuery, setTocQuery] = useState("");
   const [serverVolumes, setServerVolumes] = useState<VolumeEntry[]>([]);
   const [selectedVolume, setSelectedVolume] = useState<number | "all">("all");
@@ -766,9 +775,10 @@ export function TextReaderPage() {
       ? "font-arabic-naskh"
       : "font-arabic-uthmanic";
 
+  const isMobile = viewportWidth < 640;
   const isSpread = spreadMode === "spread";
   const fontSizeRem = (
-    (isSpread ? 1.24 : 1.38) *
+    (isSpread ? 1.24 : isMobile ? 1.28 : 1.38) *
     (preferences.arabic_font_scale_pct / 100)
   ).toFixed(3);
   const progressPct = totalSheets > 0 ? Math.min(100, Math.round((currentSheet / totalSheets) * 100)) : 0;
@@ -825,7 +835,11 @@ export function TextReaderPage() {
     return map;
   }, [chapterItems, sheets, volumeStartSheets]);
 
-  const maxCharsPerPage = isSpread ? 760 : 1150;
+  const baseCharsPerPage = isSpread ? 700 : isMobile ? 540 : 860;
+  const maxCharsPerPage = Math.max(
+    320,
+    Math.round(baseCharsPerPage * (100 / Math.max(85, preferences.arabic_font_scale_pct)))
+  );
 
   const displayPages = useMemo(() => {
     const out: DisplayPage[] = [];
@@ -1174,7 +1188,7 @@ export function TextReaderPage() {
                   ? "lg:rounded-l-none lg:min-h-[calc(100dvh-13.5rem)] lg:shadow-[inset_16px_0_24px_-18px_rgba(0,0,0,0.35)]"
                   : spreadSide === "left"
                   ? "lg:rounded-r-none lg:min-h-[calc(100dvh-13.5rem)] lg:border-r-0 lg:shadow-[inset_-16px_0_24px_-18px_rgba(0,0,0,0.35)]"
-                  : "";
+                  : "min-h-[calc(100dvh-9.5rem)] sm:min-h-[calc(100dvh-11rem)]";
 
               return (
                 <article
@@ -1184,7 +1198,7 @@ export function TextReaderPage() {
                   dir="ltr"
                   onMouseEnter={() => setCurrentSheet(page.sheet_number)}
                   className={`bg-paper-reader border rounded-xl ${
-                    isSpread ? "p-5 sm:p-6" : "p-6 sm:p-8"
+                    isSpread ? "p-5 sm:p-6" : "p-5 sm:p-7"
                   } shadow-card flex flex-col justify-between gap-4 transition-colors ${spreadEdgeCls} ${
                     hasSearchMatch
                       ? "border-gold ring-2 ring-gold/30"
@@ -1244,7 +1258,7 @@ export function TextReaderPage() {
                         <p
                           lang="ar"
                           dir="rtl"
-                          style={{ fontSize: `${fontSizeRem}rem`, lineHeight: isSpread ? 2.05 : 2.22 }}
+                          style={{ fontSize: `${fontSizeRem}rem`, lineHeight: isSpread || isMobile ? 2.05 : 2.18 }}
                           className={`${fontClass} text-text m-0 text-justify [text-align-last:right] whitespace-pre-line`}
                         >
                           {segments.map((seg, idx) => {
