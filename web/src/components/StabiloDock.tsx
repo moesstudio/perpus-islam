@@ -48,7 +48,7 @@ export function StabiloDock({
       <div
         role="toolbar"
         aria-label="Alat Stabilo lima warna"
-        className="pointer-events-auto liquid-glass-strong max-w-xl mx-auto rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+        className="pointer-events-auto liquid-glass-strong max-w-xl mx-auto rounded-xl px-3 py-2.5 sm:px-4 sm:py-3 flex flex-wrap items-center justify-center sm:justify-between gap-2.5 sm:gap-3"
       >
         <div className="flex items-center gap-2">
           {COLORS.map((c) => {
@@ -63,7 +63,7 @@ export function StabiloDock({
                   onSelectColor(c.id);
                   onSelectTool("highlight");
                 }}
-                className={`w-7 h-7 rounded-pill border-2 border-surface ${c.cls} transition-transform ${
+                className={`w-8 h-8 sm:w-7 sm:h-7 rounded-pill border-2 border-surface ${c.cls} transition-transform ${
                   pressed ? "scale-110 ring-2 ring-focus" : ""
                 }`}
               />

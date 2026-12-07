@@ -70,6 +70,15 @@ textarea:focus-visible {
   outline-offset: 2px;
 }
 
+.stabilo-yellow,
+.stabilo-green,
+.stabilo-pink,
+.stabilo-blue,
+.stabilo-orange {
+  border-radius: 3px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
 .stabilo-yellow { background-color: var(--stabilo-yellow); }
 .stabilo-green { background-color: var(--stabilo-green); }
 .stabilo-pink { background-color: var(--stabilo-pink); }

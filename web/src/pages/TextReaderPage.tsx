@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, PointerEvent as ReactPointerEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   Bookmark,
@@ -136,6 +136,24 @@ interface DisplaySegment {
   text: string;
   sentenceIdx: number;
   trailingComma: boolean;
+  wordStartIdx: number;
+}
+
+function tokenizeSegmentWords(
+  text: string
+): { token: string; isWord: boolean; localIdx: number }[] {
+  const parts = text.split(/(\s+)/);
+  let wordCounter = 0;
+  const out: { token: string; isWord: boolean; localIdx: number }[] = [];
+  for (const token of parts) {
+    if (!token) continue;
+    if (/^\s+$/.test(token)) {
+      out.push({ token, isWord: false, localIdx: -1 });
+    } else {
+      out.push({ token, isWord: true, localIdx: wordCounter++ });
+    }
+  }
+  return out;
 }
 
 interface DisplayPage {
@@ -160,7 +178,7 @@ function splitLongSegment(
 ): DisplaySegment[] {
   const words = text.split(/\s+/).filter(Boolean);
   if (words.length <= 1) {
-    return [{ sheetNumber, text, sentenceIdx, trailingComma: hasCommaAfter }];
+    return [{ sheetNumber, text, sentenceIdx, trailingComma: hasCommaAfter, wordStartIdx: 0 }];
   }
   const out: DisplaySegment[] = [];
   let buf = "";
@@ -168,7 +186,7 @@ function splitLongSegment(
   for (const w of words) {
     const wVis = visibleArabicLength(w);
     if (buf && bufVis + 1 + wVis > maxVisibleChars) {
-      out.push({ sheetNumber, text: buf, sentenceIdx, trailingComma: false });
+      out.push({ sheetNumber, text: buf, sentenceIdx, trailingComma: false, wordStartIdx: 0 });
       buf = w;
       bufVis = wVis;
     } else {
@@ -177,7 +195,7 @@ function splitLongSegment(
     }
   }
   if (buf) {
-    out.push({ sheetNumber, text: buf, sentenceIdx, trailingComma: hasCommaAfter });
+    out.push({ sheetNumber, text: buf, sentenceIdx, trailingComma: hasCommaAfter, wordStartIdx: 0 });
   }
   return out;
 }
@@ -227,19 +245,25 @@ function paginateSheetsIntoDisplayPages(
     for (const p of run) {
       const arabicText = getArabicText(p);
       const rawSentences = arabicText.split("،").filter((s) => s.trim().length > 0);
+      let sheetWordIdx = 0;
       rawSentences.forEach((seg, idx) => {
         const hasCommaAfter = idx < rawSentences.length - 1;
-        if (visibleArabicLength(seg) <= segmentChunkLimit) {
-          runSegments.push({
-            sheetNumber: p.sheet_number,
-            text: seg,
-            sentenceIdx: idx,
-            trailingComma: hasCommaAfter,
-          });
-        } else {
-          runSegments.push(
-            ...splitLongSegment(p.sheet_number, seg, idx, hasCommaAfter, segmentChunkLimit)
-          );
+        const chunks =
+          visibleArabicLength(seg) <= segmentChunkLimit
+            ? [
+                {
+                  sheetNumber: p.sheet_number,
+                  text: seg,
+                  sentenceIdx: idx,
+                  trailingComma: hasCommaAfter,
+                  wordStartIdx: 0,
+                },
+              ]
+            : splitLongSegment(p.sheet_number, seg, idx, hasCommaAfter, segmentChunkLimit);
+        for (const ch of chunks) {
+          const wordCount = ch.text.split(/\s+/).filter(Boolean).length;
+          runSegments.push({ ...ch, wordStartIdx: sheetWordIdx });
+          sheetWordIdx += wordCount;
         }
       });
     }
@@ -366,6 +390,32 @@ export function TextReaderPage() {
   const [sheetNotice, setSheetNotice] = useState<Record<number, { kind: "info" | "warn"; text: string }>>({});
   const [aiGateNotice, setAiGateNotice] = useState<string | null>(null);
   const [highlights, setHighlights] = useState<BookHighlight[]>([]);
+  const [draftStroke, setDraftStroke] = useState<{
+    sheetNumber: number;
+    mode: "highlight" | "erase";
+    color: StabiloColor;
+    words: Set<number>;
+  } | null>(null);
+  const strokeRef = useRef<{
+    active: boolean;
+    mode: "highlight" | "erase";
+    sheetNumber: number;
+    color: StabiloColor;
+    words: Set<number>;
+    touchedSentences: Set<number>;
+    lastWordIdx: number;
+    firstSentenceIdx: number;
+  }>({
+    active: false,
+    mode: "highlight",
+    sheetNumber: 1,
+    color: "yellow",
+    words: new Set(),
+    touchedSentences: new Set(),
+    lastWordIdx: -1,
+    firstSentenceIdx: 0,
+  });
+  const finalizeStrokeRef = useRef<(s: typeof strokeRef.current) => void>(() => {});
   const [copiedSheet, setCopiedSheet] = useState<number | null>(null);
 
   const [jumpOpen, setJumpOpen] = useState(false);
@@ -765,39 +815,215 @@ export function TextReaderPage() {
     }
   };
 
-  const handleWordOrSentenceClick = async (sheetNum: number, sentenceIdx: number) => {
-    if (!dockOpen || !slug) return;
-    const existing = highlights.find(
-      (h) =>
-        h.page_or_sheet_number === sheetNum &&
-        (h.selection_payload as { sentenceIdx?: number }).sentenceIdx === sentenceIdx
-    );
-
-    if (activeTool === "erase" && existing) {
-      await api.deleteHighlight(existing.id);
-      setHighlights((prev) => prev.filter((h) => h.id !== existing.id));
-    } else if (activeTool === "highlight") {
-      if (existing) {
-        await api.deleteHighlight(existing.id);
+  const { highlightByWord, highlightBySentence } = useMemo(() => {
+    const byWord = new Map<string, BookHighlight>();
+    const bySentence = new Map<string, BookHighlight>();
+    for (const h of highlights) {
+      const payload = h.selection_payload as { words?: unknown; sentenceIdx?: unknown } | undefined;
+      if (Array.isArray(payload?.words) && payload.words.length > 0) {
+        for (const w of payload.words) {
+          if (typeof w === "number") {
+            byWord.set(`${h.page_or_sheet_number}:${w}`, h);
+          }
+        }
+      } else if (typeof payload?.sentenceIdx === "number") {
+        bySentence.set(`${h.page_or_sheet_number}:${payload.sentenceIdx}`, h);
       }
+    }
+    return { highlightByWord: byWord, highlightBySentence: bySentence };
+  }, [highlights]);
+
+  const getWordColor = (sheetNum: number, wordIdx: number, sentenceIdx: number): StabiloColor | null => {
+    if (draftStroke && draftStroke.sheetNumber === sheetNum && draftStroke.words.has(wordIdx)) {
+      return draftStroke.mode === "erase" ? null : draftStroke.color;
+    }
+    const wordHl = highlightByWord.get(`${sheetNum}:${wordIdx}`);
+    if (wordHl) return wordHl.color;
+    const sentHl = highlightBySentence.get(`${sheetNum}:${sentenceIdx}`);
+    return sentHl ? sentHl.color : null;
+  };
+
+  finalizeStrokeRef.current = async (stroke) => {
+    if (!slug || stroke.words.size === 0) return;
+    const sortedWords = Array.from(stroke.words).sort((a, b) => a - b);
+    const { sheetNumber, mode, color, firstSentenceIdx, touchedSentences } = stroke;
+
+    if (mode === "erase") {
+      const toDelete = highlights.filter((h) => {
+        if (h.page_or_sheet_number !== sheetNumber) return false;
+        const payload = h.selection_payload as { words?: unknown; sentenceIdx?: unknown } | undefined;
+        if (Array.isArray(payload?.words) && payload.words.length > 0) {
+          return payload.words.some((w) => typeof w === "number" && stroke.words.has(w));
+        }
+        return typeof payload?.sentenceIdx === "number" && touchedSentences.has(payload.sentenceIdx);
+      });
+      if (toDelete.length === 0) return;
+      const deleteIds = new Set(toDelete.map((h) => h.id));
+      const snapshot = highlights;
+      setHighlights((prev) => prev.filter((h) => !deleteIds.has(h.id)));
+      try {
+        await Promise.all(
+          toDelete.filter((h) => !h.id.startsWith("temp-")).map((h) => api.deleteHighlight(h.id))
+        );
+      } catch (e) {
+        setHighlights(snapshot);
+        setSaveToast(e instanceof Error ? e.message : "Gagal menghapus sorotan Stabilo.");
+        window.setTimeout(() => setSaveToast(null), 3200);
+      }
+      return;
+    }
+
+    // Jika hanya mengetuk 1 kata yang sudah berstabilo warna persis sama (tunggal), hapus (toggle)
+    if (sortedWords.length === 1) {
+      const wIdx = sortedWords[0];
+      const existing = highlightByWord.get(`${sheetNumber}:${wIdx}`);
+      const existingWords = (existing?.selection_payload as { words?: unknown } | undefined)?.words;
+      if (
+        existing &&
+        existing.color === color &&
+        Array.isArray(existingWords) &&
+        existingWords.length === 1 &&
+        existingWords[0] === wIdx
+      ) {
+        const snapshot = highlights;
+        setHighlights((prev) => prev.filter((h) => h.id !== existing.id));
+        try {
+          if (!existing.id.startsWith("temp-")) {
+            await api.deleteHighlight(existing.id);
+          }
+        } catch (e) {
+          setHighlights(snapshot);
+          setSaveToast(e instanceof Error ? e.message : "Gagal menghapus Stabilo.");
+          window.setTimeout(() => setSaveToast(null), 3200);
+        }
+        return;
+      }
+    }
+
+    const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const tempItem: BookHighlight = {
+      id: tempId,
+      user_id: user?.id || "",
+      book_id: book?.id || "",
+      reader_mode: "text",
+      page_or_sheet_number: sheetNumber,
+      color,
+      selection_payload: { words: sortedWords, sentenceIdx: firstSentenceIdx },
+      created_at: new Date().toISOString(),
+    };
+    setHighlights((prev) => [...prev, tempItem]);
+    try {
       const res = await api.createHighlight(slug, {
         reader_mode: "text",
-        page_or_sheet_number: sheetNum,
-        color: activeColor,
-        selection_payload: { sentenceIdx },
+        page_or_sheet_number: sheetNumber,
+        color,
+        selection_payload: { words: sortedWords, sentenceIdx: firstSentenceIdx },
       });
-      setHighlights((prev) => [
-        ...prev.filter((h) => h.id !== existing?.id),
-        res.highlight,
-      ]);
+      setHighlights((prev) => prev.map((h) => (h.id === tempId ? res.highlight : h)));
+    } catch (e) {
+      setHighlights((prev) => prev.filter((h) => h.id !== tempId));
+      setSaveToast(e instanceof Error ? e.message : "Gagal menyimpan sorotan Stabilo.");
+      window.setTimeout(() => setSaveToast(null), 3200);
     }
+  };
+
+  useEffect(() => {
+    const onPointerMove = (e: PointerEvent) => {
+      if (!strokeRef.current.active) return;
+      const el = document.elementFromPoint(e.clientX, e.clientY)?.closest("[data-stabilo-word]") as HTMLElement | null;
+      if (!el) return;
+      const sheetAttr = Number(el.dataset.stabiloSheet);
+      const wordAttr = Number(el.dataset.stabiloWord);
+      const sentAttr = Number(el.dataset.stabiloSentence);
+      if (Number.isNaN(sheetAttr) || Number.isNaN(wordAttr) || sheetAttr !== strokeRef.current.sheetNumber) {
+        return;
+      }
+      const prevLast = strokeRef.current.lastWordIdx;
+      let changed = !strokeRef.current.words.has(wordAttr);
+      strokeRef.current.words.add(wordAttr);
+      if (!Number.isNaN(sentAttr)) {
+        strokeRef.current.touchedSentences.add(sentAttr);
+      }
+      if (prevLast >= 0 && Math.abs(wordAttr - prevLast) <= 40) {
+        const start = Math.min(prevLast, wordAttr);
+        const end = Math.max(prevLast, wordAttr);
+        for (let k = start; k <= end; k++) {
+          if (!strokeRef.current.words.has(k)) {
+            strokeRef.current.words.add(k);
+            changed = true;
+          }
+        }
+      }
+      strokeRef.current.lastWordIdx = wordAttr;
+      if (changed) {
+        setDraftStroke({
+          sheetNumber: strokeRef.current.sheetNumber,
+          mode: strokeRef.current.mode,
+          color: strokeRef.current.color,
+          words: new Set(strokeRef.current.words),
+        });
+      }
+    };
+
+    const finishStroke = () => {
+      if (!strokeRef.current.active) return;
+      const completed = {
+        ...strokeRef.current,
+        words: new Set(strokeRef.current.words),
+        touchedSentences: new Set(strokeRef.current.touchedSentences),
+      };
+      strokeRef.current.active = false;
+      setDraftStroke(null);
+      finalizeStrokeRef.current(completed);
+    };
+
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", finishStroke);
+    window.addEventListener("pointercancel", finishStroke);
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", finishStroke);
+      window.removeEventListener("pointercancel", finishStroke);
+    };
+  }, []);
+
+  const startWordStroke = (
+    e: ReactPointerEvent<HTMLSpanElement>,
+    sheetNum: number,
+    wordIdx: number,
+    sentenceIdx: number
+  ) => {
+    if (!dockOpen || activeTool === "scroll" || !slug) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    e.preventDefault();
+    const mode = activeTool === "erase" ? "erase" : "highlight";
+    const words = new Set([wordIdx]);
+    strokeRef.current = {
+      active: true,
+      mode,
+      sheetNumber: sheetNum,
+      color: activeColor,
+      words,
+      touchedSentences: new Set([sentenceIdx]),
+      lastWordIdx: wordIdx,
+      firstSentenceIdx: sentenceIdx,
+    };
+    setDraftStroke({ sheetNumber: sheetNum, mode, color: activeColor, words });
   };
 
   const handleUndoHighlight = async () => {
     const last = highlights[highlights.length - 1];
     if (!last) return;
-    await api.deleteHighlight(last.id);
     setHighlights((prev) => prev.slice(0, -1));
+    if (!last.id.startsWith("temp-")) {
+      try {
+        await api.deleteHighlight(last.id);
+      } catch (e) {
+        setHighlights((prev) => [...prev, last]);
+        setSaveToast(e instanceof Error ? e.message : "Gagal mengurungkan Stabilo.");
+        window.setTimeout(() => setSaveToast(null), 3200);
+      }
+    }
   };
 
   const copyIbaratWithCitation = async (page: BookPage) => {
@@ -923,7 +1149,7 @@ export function TextReaderPage() {
   const isMobile = viewportSize.w < 640;
   const isSpread = spreadMode === "spread";
   const fontSizeRem = (
-    (isSpread ? 1.24 : isMobile ? 1.28 : 1.38) *
+    (isSpread && isMobile ? 0.94 : isSpread ? 1.24 : isMobile ? 1.28 : 1.38) *
     (preferences.arabic_font_scale_pct / 100)
   ).toFixed(3);
   const progressPct = totalSheets > 0 ? Math.min(100, Math.round((currentSheet / totalSheets) * 100)) : 0;
@@ -988,7 +1214,7 @@ export function TextReaderPage() {
     viewportSize.h - (isSpread ? 330 : isMobile ? 330 : 290)
   );
   const cardInnerWidthPx = isSpread
-    ? Math.min(540, Math.max(320, viewportSize.w / 2 - 76))
+    ? Math.min(540, Math.max(150, viewportSize.w / 2 - (isMobile ? 28 : 76)))
     : Math.min(680, Math.max(280, viewportSize.w - 76));
   const linesPerCard = Math.max(8, Math.floor(cardInnerHeightPx / lineHeightPx));
   const charsPerLine = Math.max(
@@ -1171,15 +1397,15 @@ export function TextReaderPage() {
                 onClick={() => toggleSpreadMode()}
                 aria-label="Mode dua halaman kitab"
                 aria-pressed={isSpread}
-                title="Mode baca 2 halaman kitab (PC/Landscape)"
-                className={`hidden lg:inline-flex h-9 px-3 rounded-pill border text-xs font-semibold items-center gap-1.5 ${
+                title="Mode baca 2 halaman kitab (HP & PC)"
+                className={`inline-flex h-9 px-2.5 sm:px-3 rounded-pill border text-xs font-semibold items-center gap-1.5 ${
                   isSpread
                     ? "bg-accent text-on-accent border-accent"
                     : "bg-surface border-border text-text hover:bg-surface-subtle"
                 }`}
               >
                 <BookOpenCheck className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>2 Halaman</span>
+                <span className="hidden sm:inline">2 Halaman</span>
               </button>
 
               <button
@@ -1278,7 +1504,7 @@ export function TextReaderPage() {
       <main
         className={`${
           isSpread || hasAnyTranslation ? "max-w-6xl" : "max-w-3xl"
-        } mx-auto px-4 pt-5 flex flex-col gap-6 transition-all`}
+        } mx-auto ${isSpread && isMobile ? "px-1.5" : "px-4"} pt-5 flex flex-col gap-6 transition-all`}
       >
         {error && <ErrorBanner message={error} />}
 
@@ -1332,7 +1558,11 @@ export function TextReaderPage() {
 
         {dockOpen && (
           <div role="status" className="liquid-glass-strong rounded-xl px-4 py-2.5 text-xs font-semibold text-text text-center border border-border">
-            Ketuk kalimat pada lembaran kitab untuk menandai dengan Stabilo atau pilih Hapus untuk membersihkan sorotan.
+            {activeTool === "scroll"
+              ? "Mode Geser aktif: usap layar untuk menggulir kitab seperti biasa. Pilih Stabilo untuk mulai menandai kata."
+              : activeTool === "erase"
+              ? "Mode Hapus aktif: ketuk atau usap kata berstabilo untuk menghapus sorotan."
+              : "Ketuk kata atau seret jari/kursor menyusuri kalimat Arab untuk menandai dengan Stabilo."}
           </div>
         )}
 
@@ -1356,11 +1586,12 @@ export function TextReaderPage() {
               const showSplitCard = !isSpread && splitTranslation && hasTrans;
               const bigChapterTitle = isFirstPart ? chapterHeadingBySheet.get(page.sheet_number) : undefined;
               const bigChapterArabic = bigChapterTitle ? /[\u0600-\u06FF]/.test(bigChapterTitle) : false;
+              const compactSpread = isSpread && isMobile;
               const spreadEdgeCls =
                 spreadSide === "right"
-                  ? "lg:rounded-l-none lg:min-h-[calc(100dvh-13.5rem)] lg:shadow-[inset_16px_0_24px_-18px_rgba(0,0,0,0.35)]"
+                  ? "rounded-l-none min-h-[calc(100dvh-13.5rem)] shadow-[inset_16px_0_24px_-18px_rgba(0,0,0,0.35)]"
                   : spreadSide === "left"
-                  ? "lg:rounded-r-none lg:min-h-[calc(100dvh-13.5rem)] lg:border-r-0 lg:shadow-[inset_-16px_0_24px_-18px_rgba(0,0,0,0.35)]"
+                  ? "rounded-r-none min-h-[calc(100dvh-13.5rem)] border-r-0 shadow-[inset_-16px_0_24px_-18px_rgba(0,0,0,0.35)]"
                   : "min-h-[calc(100dvh-9.5rem)] sm:min-h-[calc(100dvh-11rem)]";
 
               return (
@@ -1371,8 +1602,8 @@ export function TextReaderPage() {
                   dir="ltr"
                   onMouseEnter={() => setCurrentSheet(page.sheet_number)}
                   className={`bg-paper-reader border rounded-xl ${
-                    isSpread ? "p-5 sm:p-6" : "p-5 sm:p-7"
-                  } shadow-card flex flex-col justify-between gap-4 transition-colors ${spreadEdgeCls} ${
+                    isSpread ? "p-2.5 sm:p-5 lg:p-6" : "p-5 sm:p-7"
+                  } min-w-0 overflow-hidden shadow-card flex flex-col justify-between gap-4 transition-colors ${spreadEdgeCls} ${
                     hasSearchMatch
                       ? "border-gold ring-2 ring-gold/30"
                       : isSheetSaved
@@ -1380,9 +1611,9 @@ export function TextReaderPage() {
                       : "border-border"
                   }`}
                 >
-                  <div className="flex flex-col gap-4">
+                  <div className="flex flex-col gap-3 sm:gap-4">
                     {/* Header berjalan tiap lembar */}
-                    <div className="flex items-center justify-between gap-3 pb-2.5 border-b border-gold/25 text-xs text-muted">
+                    <div className={`flex items-center justify-between gap-2 pb-2 border-b border-gold/25 ${compactSpread ? "text-[10px]" : "text-xs"} text-muted`}>
                       <span
                         lang={/[\u0600-\u06FF]/.test(page.chapter_title) ? "ar" : "id"}
                         dir={/[\u0600-\u06FF]/.test(page.chapter_title) ? "rtl" : "ltr"}
@@ -1391,14 +1622,18 @@ export function TextReaderPage() {
                         {page.chapter_title}
                         {partTotal > 1 ? ` · (${partIndex + 1}/${partTotal})` : ""}
                       </span>
-                      <span lang="ar" dir="rtl" className="font-arabic-uthmanic shrink-0 text-gold">
+                      <span
+                        lang="ar"
+                        dir="rtl"
+                        className={`font-arabic-uthmanic text-gold truncate ${isSpread ? "max-w-[45%]" : "shrink-0"}`}
+                      >
                         {book?.title_arabic}
                       </span>
                     </div>
 
                     {/* Judul Besar Per Bab (hanya muncul di bagian pertama lembar awal bab) */}
                     {bigChapterTitle && (
-                      <div className="rounded-lg border border-gold/35 bg-gold-surface/70 px-4 py-3 text-center flex flex-col items-center gap-1.5">
+                      <div className={`rounded-lg border border-gold/35 bg-gold-surface/70 ${compactSpread ? "px-2 py-2" : "px-4 py-3"} text-center flex flex-col items-center gap-1.5`}>
                         <div className="flex items-center gap-2 opacity-80" aria-hidden="true">
                           <span className="h-px w-8 bg-gold/60" />
                           <span className="w-1.5 h-1.5 rotate-45 bg-gold" />
@@ -1410,9 +1645,9 @@ export function TextReaderPage() {
                           className={`${
                             bigChapterArabic
                               ? isSpread
-                                ? "font-arabic-uthmanic text-lg sm:text-xl"
+                                ? "font-arabic-uthmanic text-sm sm:text-xl"
                                 : "font-arabic-uthmanic text-xl sm:text-2xl"
-                              : "font-display text-base sm:text-lg"
+                              : "font-display text-sm sm:text-lg"
                           } font-bold text-gold m-0 leading-snug`}
                         >
                           {bigChapterTitle}
@@ -1431,30 +1666,72 @@ export function TextReaderPage() {
                         <p
                           lang="ar"
                           dir="rtl"
-                          style={{ fontSize: `${fontSizeRem}rem`, lineHeight: isSpread || isMobile ? 2.05 : 2.18 }}
-                          className={`${fontClass} text-text m-0 text-justify [text-align-last:right] whitespace-pre-line`}
+                          style={{
+                            fontSize: `${fontSizeRem}rem`,
+                            lineHeight: isSpread || isMobile ? 2.05 : 2.18,
+                            touchAction: dockOpen && activeTool !== "scroll" ? "none" : "auto",
+                          }}
+                          className={`${fontClass} text-text m-0 text-justify [text-align-last:right] whitespace-pre-line ${
+                            dockOpen && activeTool !== "scroll" ? "select-none" : ""
+                          }`}
                         >
                           {segments.map((seg, idx) => {
-                            const hl = highlights.find(
-                              (h) =>
-                                h.page_or_sheet_number === seg.sheetNumber &&
-                                (h.selection_payload as { sentenceIdx?: number }).sentenceIdx === seg.sentenceIdx
-                            );
-                            const colorCls = hl ? `stabilo-${hl.color}` : "";
-                            const matchSeg =
-                              normalizedQuery &&
+                            const tokens = tokenizeSegmentWords(seg.text);
+                            const segMatch =
+                              Boolean(normalizedQuery) &&
                               normalizeArabicForSearch(seg.text).includes(normalizedQuery);
+                            const isPhraseQuery = normalizedQuery.includes(" ");
                             return (
-                              <span
-                                key={`${seg.sheetNumber}-${seg.sentenceIdx}-${idx}`}
-                                onClick={() => handleWordOrSentenceClick(seg.sheetNumber, seg.sentenceIdx)}
-                                className={`${colorCls} ${
-                                  matchSeg && !colorCls ? "bg-gold-surface ring-1 ring-gold/50 rounded-sm px-0.5" : ""
-                                } ${dockOpen ? "cursor-pointer rounded-sm px-0.5" : ""}`}
-                              >
-                                {seg.text}
+                              <Fragment key={`${seg.sheetNumber}-${seg.sentenceIdx}-${idx}`}>
+                                {tokens.map((tok, tIdx) => {
+                                  if (!tok.isWord) {
+                                    const prevTok = tokens[tIdx - 1];
+                                    const nextTok = tokens[tIdx + 1];
+                                    const prevColor = prevTok?.isWord
+                                      ? getWordColor(seg.sheetNumber, seg.wordStartIdx + prevTok.localIdx, seg.sentenceIdx)
+                                      : null;
+                                    const nextColor = nextTok?.isWord
+                                      ? getWordColor(seg.sheetNumber, seg.wordStartIdx + nextTok.localIdx, seg.sentenceIdx)
+                                      : null;
+                                    const bridgeCls =
+                                      prevColor && nextColor && prevColor === nextColor
+                                        ? `stabilo-${prevColor}`
+                                        : "";
+                                    return bridgeCls ? (
+                                      <span key={`sp-${tIdx}`} className={bridgeCls}>
+                                        {tok.token}
+                                      </span>
+                                    ) : (
+                                      tok.token
+                                    );
+                                  }
+                                  const wIdx = seg.wordStartIdx + tok.localIdx;
+                                  const wColor = getWordColor(seg.sheetNumber, wIdx, seg.sentenceIdx);
+                                  const colorCls = wColor ? `stabilo-${wColor}` : "";
+                                  const wordMatch =
+                                    segMatch &&
+                                    (isPhraseQuery || normalizeArabicForSearch(tok.token).includes(normalizedQuery));
+                                  return (
+                                    <span
+                                      key={`w-${wIdx}`}
+                                      data-stabilo-sheet={seg.sheetNumber}
+                                      data-stabilo-word={wIdx}
+                                      data-stabilo-sentence={seg.sentenceIdx}
+                                      onPointerDown={(e) =>
+                                        startWordStroke(e, seg.sheetNumber, wIdx, seg.sentenceIdx)
+                                      }
+                                      className={`${colorCls} ${
+                                        wordMatch && !colorCls
+                                          ? "bg-gold-surface ring-1 ring-gold/50 rounded-sm px-0.5"
+                                          : ""
+                                      } ${dockOpen && activeTool !== "scroll" ? "cursor-crosshair" : ""}`}
+                                    >
+                                      {tok.token}
+                                    </span>
+                                  );
+                                })}
                                 {seg.trailingComma ? "،" : " "}
-                              </span>
+                              </Fragment>
                             );
                           })}
                         </p>
@@ -1512,14 +1789,14 @@ export function TextReaderPage() {
                   </div>
 
                   {/* Kaki kartu ringkas dengan nomor cetak di tengah + tombol aksi rapi */}
-                  <div className="pt-2.5 border-t border-gold/20 flex flex-col gap-2.5">
-                    <div className="flex items-center justify-center gap-3 text-xs text-muted tabular-nums">
-                      <span className="font-arabic-uthmanic text-sm text-gold" dir="rtl">
+                  <div className="pt-2.5 border-t border-gold/20 flex flex-col gap-2">
+                    <div className={`flex items-center justify-center gap-2 ${compactSpread ? "text-[10px]" : "gap-3 text-xs"} text-muted tabular-nums`}>
+                      <span className={`font-arabic-uthmanic ${compactSpread ? "text-xs" : "text-sm"} text-gold`} dir="rtl">
                         ـ {toArabicNumerals(page.page_number)} ـ
                       </span>
                       <span aria-hidden="true">·</span>
                       <span>
-                        Jilid {page.volume_number} · Hlm {page.page_number} · Lembar{" "}
+                        Jilid {page.volume_number} · Hlm {page.page_number} · {compactSpread ? "Lbr" : "Lembar"}{" "}
                         {endSheetNumber > page.sheet_number
                           ? `${page.sheet_number}–${endSheetNumber}`
                           : page.sheet_number}
@@ -1527,13 +1804,15 @@ export function TextReaderPage() {
                       </span>
                     </div>
 
-                    <div className="flex flex-wrap items-center justify-center sm:justify-between gap-2">
-                      <div className="flex flex-wrap items-center justify-center gap-1.5">
+                    <div className={`flex flex-wrap items-center justify-center sm:justify-between ${compactSpread ? "gap-1" : "gap-2"}`}>
+                      <div className={`flex flex-wrap items-center justify-center ${compactSpread ? "gap-1" : "gap-1.5"}`}>
                         <button
                           type="button"
                           disabled={translatingSheet === page.sheet_number}
                           onClick={() => handleTranslate(page.sheet_number)}
-                          className="h-8 px-3 rounded-pill border border-border bg-surface text-xs font-semibold text-text hover:bg-surface-subtle disabled:opacity-60"
+                          className={`${
+                            compactSpread ? "h-7 px-2 text-[10px]" : "h-8 px-3 text-xs"
+                          } rounded-pill border border-border bg-surface font-semibold text-text hover:bg-surface-subtle disabled:opacity-60`}
                         >
                           {translatingSheet === page.sheet_number
                             ? "Menerjemahkan..."
@@ -1548,7 +1827,9 @@ export function TextReaderPage() {
                           type="button"
                           disabled={vocalizingSheet === page.sheet_number}
                           onClick={() => handleHarakat(page.sheet_number)}
-                          className="h-8 px-3 rounded-pill border border-border bg-surface text-xs font-semibold text-text hover:bg-surface-subtle disabled:opacity-60"
+                          className={`${
+                            compactSpread ? "h-7 px-2 text-[10px]" : "h-8 px-3 text-xs"
+                          } rounded-pill border border-border bg-surface font-semibold text-text hover:bg-surface-subtle disabled:opacity-60`}
                         >
                           {vocalizingSheet === page.sheet_number
                             ? "Memberi harakat..."
@@ -1560,12 +1841,14 @@ export function TextReaderPage() {
                         </button>
                       </div>
 
-                      <div className="flex flex-wrap items-center justify-center gap-1.5">
+                      <div className={`flex flex-wrap items-center justify-center ${compactSpread ? "gap-1" : "gap-1.5"}`}>
                         <button
                           type="button"
                           disabled={savingProgress}
                           onClick={() => handleSaveLastRead(page)}
-                          className={`h-8 px-3 rounded-pill border text-xs font-semibold inline-flex items-center gap-1.5 ${
+                          className={`${
+                            compactSpread ? "h-7 px-2 text-[10px]" : "h-8 px-3 text-xs"
+                          } rounded-pill border font-semibold inline-flex items-center gap-1 ${
                             isSheetSaved
                               ? "bg-success-surface border-success text-success"
                               : "bg-surface border-border text-text hover:bg-surface-subtle"
@@ -1582,7 +1865,9 @@ export function TextReaderPage() {
                         <button
                           type="button"
                           onClick={() => copyIbaratWithCitation(page)}
-                          className="h-8 px-3 rounded-pill border border-border bg-surface text-xs font-semibold text-text inline-flex items-center gap-1.5 hover:bg-surface-subtle"
+                          className={`${
+                            compactSpread ? "h-7 px-2 text-[10px]" : "h-8 px-3 text-xs"
+                          } rounded-pill border border-border bg-surface font-semibold text-text inline-flex items-center gap-1 hover:bg-surface-subtle`}
                         >
                           {copiedSheet === page.sheet_number ? (
                             <Check className="w-3.5 h-3.5 text-success" aria-hidden="true" />
@@ -1629,7 +1914,7 @@ export function TextReaderPage() {
                 </span>
                 <div
                   dir="rtl"
-                  className="grid grid-cols-1 lg:grid-cols-2 lg:gap-0 gap-6 items-stretch"
+                  className="grid grid-cols-2 gap-0 items-stretch"
                 >
                   {renderCard(firstDp, pair.length > 1 ? "right" : undefined)}
                   {pair[1] && renderCard(pair[1], "left")}
@@ -1644,17 +1929,19 @@ export function TextReaderPage() {
                       (sheets.length === 0 || sheets[sheets.length - 1].sheet_number >= totalSheets)
                     }
                     onClick={goNextSpread}
-                    className="h-10 px-4 rounded-pill bg-accent text-on-accent text-xs font-semibold disabled:opacity-40 hover:bg-accent-hover"
+                    className="h-9 sm:h-10 px-3 sm:px-4 rounded-pill bg-accent text-on-accent text-[11px] sm:text-xs font-semibold disabled:opacity-40 hover:bg-accent-hover"
                   >
-                    ← Halaman berikutnya
+                    <span className="sm:hidden">← Berikutnya</span>
+                    <span className="hidden sm:inline">← Halaman berikutnya</span>
                   </button>
                   <button
                     type="button"
                     disabled={activeSpreadIdx <= 0 && (sheets.length === 0 || sheets[0].sheet_number <= 1)}
                     onClick={goPrevSpread}
-                    className="h-10 px-4 rounded-pill bg-surface border border-border-input text-xs font-semibold text-text disabled:opacity-40 hover:bg-surface-subtle"
+                    className="h-9 sm:h-10 px-3 sm:px-4 rounded-pill bg-surface border border-border-input text-[11px] sm:text-xs font-semibold text-text disabled:opacity-40 hover:bg-surface-subtle"
                   >
-                    Halaman sebelumnya →
+                    <span className="sm:hidden">Sebelumnya →</span>
+                    <span className="hidden sm:inline">Halaman sebelumnya →</span>
                   </button>
                 </div>
               </div>
@@ -1877,9 +2164,9 @@ export function TextReaderPage() {
                 </div>
               </div>
 
-              {/* Tampilan halaman PC / Landscape (1 Halaman vs 2 Halaman Kitab RTL) */}
+              {/* Tampilan halaman HP & PC (1 Halaman vs 2 Halaman Kitab RTL) */}
               <div className="flex flex-col gap-2">
-                <span className="text-xs font-bold text-text">Tata letak halaman (PC / Landscape)</span>
+                <span className="text-xs font-bold text-text">Tata letak halaman (HP & PC)</span>
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
