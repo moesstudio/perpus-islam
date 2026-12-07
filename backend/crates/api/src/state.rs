@@ -269,7 +269,9 @@ fn bootstrap_super_admin(config: &AppConfig, store: &mut PersistedStore) -> bool
         if existing.pro_activated_at.is_none() {
             existing.pro_activated_at = Some(now);
         }
-        existing.password_hash = password_hash;
+        if existing.password_hash.is_empty() {
+            existing.password_hash = password_hash;
+        }
         if existing.name.trim().is_empty() {
             existing.name = config.super_admin_name.clone();
         }

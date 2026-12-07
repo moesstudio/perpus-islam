@@ -66,5 +66,14 @@ test.describe("F09 Super Admin Dashboard", () => {
     await page.getByRole("tab", { name: "Pengaturan Sistem" }).click();
     await expect(page.getByRole("heading", { name: /Pengaturan Runtime & Kunci AI/i })).toBeVisible();
     await expectZeroAxeViolations(page);
+
+    // 6. Super Admin can change password directly from /profil UI
+    await page.goto("/profil");
+    await page.getByRole("button", { name: "Ubah kata sandi" }).click();
+    await page.getByLabel("Kata sandi baru", { exact: true }).fill("RotatedAdminPass456!");
+    await page.getByLabel("Konfirmasi kata sandi baru").fill("RotatedAdminPass456!");
+    await page.getByRole("button", { name: "Simpan kata sandi" }).click();
+    await expect(page.getByRole("status")).toContainText("Kata sandi berhasil diperbarui");
+    await expectZeroAxeViolations(page);
   });
 });

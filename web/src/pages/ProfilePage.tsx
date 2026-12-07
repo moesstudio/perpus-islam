@@ -36,6 +36,12 @@ export function ProfilePage() {
 
   const [editNameOpen, setEditNameOpen] = useState(false);
   const [newName, setNewName] = useState(user?.name || "");
+  const [editPwOpen, setEditPwOpen] = useState(false);
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmNewPassword, setConfirmNewPassword] = useState("");
+  const [pwMsg, setPwMsg] = useState<string | null>(null);
+  const [pwErr, setPwErr] = useState<string | null>(null);
+  const [pwSaving, setPwSaving] = useState(false);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
 
   const switchTab = (next: "login" | "register") => {
@@ -106,6 +112,32 @@ export function ProfilePage() {
     const res = await api.patchMe({ name: newName.trim() });
     updateUserLocal(res.user);
     setEditNameOpen(false);
+  };
+
+  const handleSavePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPwErr(null);
+    setPwMsg(null);
+    if (newPassword.length < 6) {
+      setPwErr("Kata sandi baru minimal 6 karakter.");
+      return;
+    }
+    if (newPassword !== confirmNewPassword) {
+      setPwErr("Konfirmasi kata sandi baru tidak cocok.");
+      return;
+    }
+    setPwSaving(true);
+    try {
+      await api.patchMe({ new_password: newPassword });
+      setNewPassword("");
+      setConfirmNewPassword("");
+      setPwMsg("Kata sandi berhasil diperbarui.");
+      setEditPwOpen(false);
+    } catch (e) {
+      setPwErr(e instanceof Error ? e.message : "Gagal memperbarui kata sandi.");
+    } finally {
+      setPwSaving(false);
+    }
   };
 
   if (user) {
@@ -203,6 +235,70 @@ export function ProfilePage() {
                 />
                 <button type="submit" className="h-9 px-4 rounded-pill bg-accent text-on-accent text-xs font-semibold">
                   Simpan
+                </button>
+              </form>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                setPwErr(null);
+                setPwMsg(null);
+                setEditPwOpen((v) => !v);
+              }}
+              className="w-full px-5 py-3.5 flex items-center justify-between text-sm font-semibold text-text hover:bg-surface-subtle"
+            >
+              <span>Ubah kata sandi</span>
+              <ChevronRight className="w-4 h-4 text-muted" aria-hidden="true" />
+            </button>
+
+            {pwMsg && (
+              <div role="status" className="px-5 py-2.5 bg-success-surface text-xs font-semibold text-success">
+                {pwMsg}
+              </div>
+            )}
+
+            {editPwOpen && (
+              <form onSubmit={handleSavePassword} className="px-5 py-3.5 bg-bg flex flex-col gap-2.5">
+                {pwErr && <ErrorBanner message={pwErr} />}
+                <div>
+                  <label htmlFor="profile-new-pw" className="text-xs font-semibold text-text block mb-1">
+                    Kata sandi baru
+                  </label>
+                  <input
+                    id="profile-new-pw"
+                    type="password"
+                    autoComplete="new-password"
+                    required
+                    minLength={6}
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder="Minimal 6 karakter"
+                    className="w-full h-9 px-3 rounded-md border border-border-input bg-surface text-sm text-text"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="profile-confirm-pw" className="text-xs font-semibold text-text block mb-1">
+                    Konfirmasi kata sandi baru
+                  </label>
+                  <input
+                    id="profile-confirm-pw"
+                    type="password"
+                    autoComplete="new-password"
+                    required
+                    minLength={6}
+                    value={confirmNewPassword}
+                    onChange={(e) => setConfirmNewPassword(e.target.value)}
+                    placeholder="Ulangi kata sandi baru"
+                    className="w-full h-9 px-3 rounded-md border border-border-input bg-surface text-sm text-text"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={pwSaving}
+                  className="self-start h-9 px-4 rounded-pill bg-accent text-on-accent text-xs font-semibold disabled:opacity-60"
+                >
+                  {pwSaving ? "Menyimpan..." : "Simpan kata sandi"}
                 </button>
               </form>
             )}
