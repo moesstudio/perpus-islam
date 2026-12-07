@@ -1071,25 +1071,55 @@ const SURAH_NAMES: [&str; 114] = [
     "سورة الناس (An-Nas)",
 ];
 
+fn has_readable_letters(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_ascii_alphabetic()
+            || ('\u{0621}'..='\u{064A}').contains(&c)
+            || ('\u{0671}'..='\u{06D3}').contains(&c)
+    })
+}
+
 fn clean_chapter_title(raw: &str) -> String {
     let mut s = raw
         .replace("###", " ")
         .replace('|', " ")
         .replace("~~", " ")
         .replace("#~#", " ")
-        .replace("%~%", " ");
+        .replace("%~%", " ")
+        .replace('¶', " ");
 
-    // Hapus token markup OpenITI seperti PageV01P005 atau ms0123 jika tersisa
+    // Potong catatan kurung ganda terpotong di akhir judul seperti "((مع تكملة السب"
+    if let Some(idx) = s.find("((") {
+        if !s[idx..].contains("))") {
+            s.truncate(idx);
+        }
+    }
+    s = s
+        .replace("((", " ")
+        .replace("))", " ")
+        .replace('[', " ")
+        .replace(']', " ");
+
+    // Hapus token markup & editorial OpenITI
     let tokens: Vec<&str> = s
         .split_whitespace()
         .filter(|tok| {
             let t = *tok;
-            !(t.starts_with("PageV") && t.contains('P'))
+            let upper = t.to_ascii_uppercase();
+            !matches!(
+                upper.as_str(),
+                "CHECK" | "EDIT" | "TODO" | "BOOK_TITLE" | "PARATEXT" | "FOOTNOTE" | "HEADER"
+            ) && !(t.starts_with("PageV") && t.contains('P'))
                 && !(t.starts_with("ms") && t.len() > 2 && t[2..].chars().all(|c| c.is_ascii_digit()))
                 && !t.starts_with('@')
         })
         .collect();
-    s = tokens.join(" ");
+    let trim_chars: &[char] = &['*', '•', '·', '-', '–', '—', ':', '=', '/', ' ', '\t'];
+    s = tokens.join(" ").trim_matches(trim_chars).to_string();
+
+    if s.is_empty() || !has_readable_letters(&s) {
+        return String::new();
+    }
 
     // Petakan "تفسير سورة <N>" atau "Surat <N>" ke nama surah lengkap
     if let Some(rest) = s.strip_prefix("تفسير سورة ") {
@@ -1120,11 +1150,7 @@ fn clean_chapter_title(raw: &str) -> String {
         }
     }
 
-    if s.is_empty() {
-        raw.trim().to_string()
-    } else {
-        s
-    }
+    s
 }
 
 fn infer_volumes_for_r2(chapters: Vec<crate::r2::R2Chapter>) -> Vec<(String, i32, i32, i32)> {
@@ -1180,11 +1206,19 @@ fn clean_and_dedupe_chapters(
     let mut merged: Vec<Entry> = Vec::new();
     for (title_raw, vol_raw, sheet, page) in raw {
         let vol = vol_raw.max(1);
-        let title = clean_chapter_title(&title_raw);
-        let title = if title.is_empty() {
-            format!("Lembar {sheet}")
+        let cleaned = clean_chapter_title(&title_raw);
+        let title = if cleaned.is_empty() {
+            if let Some(last) = merged.last() {
+                if last.volume == vol {
+                    last.title.clone()
+                } else {
+                    format!("Pasal {sheet}")
+                }
+            } else {
+                format!("Pasal {sheet}")
+            }
         } else {
-            title
+            cleaned
         };
         if let Some(last) = merged.last_mut() {
             if last.volume == vol && last.title == title {
@@ -1340,9 +1374,11 @@ pub async fn get_book_sheets(
 
     for p in &mut sheets {
         let cleaned = clean_chapter_title(&p.chapter_title);
-        if !cleaned.is_empty() {
-            p.chapter_title = cleaned;
-        }
+        p.chapter_title = if cleaned.is_empty() {
+            format!("Pasal {}", p.sheet_number)
+        } else {
+            cleaned
+        };
     }
 
     Ok(Json(serde_json::json!({
@@ -2927,4 +2963,42 @@ pub async fn ask_help_assistant(
     };
 
     Json(serde_json::json!({ "answer": answer }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_chapter_title_sanitizes_openiti_artifacts_and_surahs() {
+        assert_eq!(clean_chapter_title("CHECK [الجزء 1]"), "الجزء 1");
+        assert_eq!(
+            clean_chapter_title("[المجموع شرح المهذب ((مع تكملة السب"),
+            "المجموع شرح المهذب"
+        );
+        assert_eq!(
+            clean_chapter_title("* باب في نسب الشافعي"),
+            "باب في نسب الشافعي"
+        );
+        assert_eq!(clean_chapter_title("• أقسام المياه"), "أقسام المياه");
+        assert_eq!(
+            clean_chapter_title("تفسير سورة 1"),
+            "تفسير سورة الفاتحة (Al-Fatihah)"
+        );
+        assert_eq!(clean_chapter_title("1-"), "");
+    }
+
+    #[test]
+    fn clean_and_dedupe_chapters_inherits_stub_titles_in_same_volume() {
+        let (vols, chs) = clean_and_dedupe_chapters(vec![
+            ("مقدمة".to_string(), 1, 1, 1),
+            ("1-".to_string(), 1, 2, 2),
+            ("CHECK [فصل في الطهارة]".to_string(), 1, 3, 3),
+        ]);
+        assert_eq!(vols.len(), 1);
+        assert_eq!(chs.len(), 2);
+        assert_eq!(chs[0]["title"], "مقدمة");
+        assert_eq!(chs[0]["end_sheet"], 2);
+        assert_eq!(chs[1]["title"], "فصل في الطهارة");
+    }
 }
