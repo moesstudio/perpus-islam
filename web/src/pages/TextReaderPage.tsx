@@ -188,7 +188,8 @@ function paginateSheetsIntoDisplayPages(
   volumeStartSheets: Map<number, number>,
   chapterHeadingBySheet: Map<number, string>,
   targetChars: number,
-  charsPerLine: number
+  charsPerLine: number,
+  bannerLines = 2.2
 ): DisplayPage[] {
   if (sheets.length === 0) return [];
 
@@ -260,7 +261,7 @@ function paginateSheetsIntoDisplayPages(
 
     const hasFirstChapterBanner = chapterHeadingBySheet.has(run[0].sheet_number);
     const firstPageCap = hasFirstChapterBanner
-      ? Math.max(260, targetChars - Math.round(charsPerLine * 2.2))
+      ? Math.max(260, targetChars - Math.round(charsPerLine * bannerLines))
       : targetChars;
 
     const totalCost = runSegments.reduce((sum, seg) => sum + segmentCost(seg), 0);
@@ -984,14 +985,20 @@ export function TextReaderPage() {
   const lineHeightPx = fontSizePx * lineHeightNum;
   const cardInnerHeightPx = Math.max(
     340,
-    viewportSize.h - (isSpread ? 330 : isMobile ? 260 : 290)
+    viewportSize.h - (isSpread ? 330 : isMobile ? 330 : 290)
   );
   const cardInnerWidthPx = isSpread
     ? Math.min(540, Math.max(320, viewportSize.w / 2 - 76))
     : Math.min(680, Math.max(280, viewportSize.w - 76));
   const linesPerCard = Math.max(8, Math.floor(cardInnerHeightPx / lineHeightPx));
-  const charsPerLine = Math.max(24, Math.floor(cardInnerWidthPx / (fontSizePx * 0.47)));
-  const targetVisibleChars = Math.max(320, Math.round(linesPerCard * charsPerLine * 0.94));
+  const charsPerLine = Math.max(
+    24,
+    Math.floor(cardInnerWidthPx / (fontSizePx * (isMobile ? 0.37 : 0.47)))
+  );
+  const targetVisibleChars = Math.max(
+    320,
+    Math.round(linesPerCard * charsPerLine * (isMobile ? 0.98 : 0.94))
+  );
 
   const displayPages = useMemo(() => {
     return paginateSheetsIntoDisplayPages(
@@ -1007,7 +1014,8 @@ export function TextReaderPage() {
       volumeStartSheets,
       chapterHeadingBySheet,
       targetVisibleChars,
-      charsPerLine
+      charsPerLine,
+      isMobile ? 3.8 : 2.2
     );
   }, [
     sheets,
@@ -1017,6 +1025,7 @@ export function TextReaderPage() {
     chapterHeadingBySheet,
     targetVisibleChars,
     charsPerLine,
+    isMobile,
   ]);
 
   const spreadGroups = useMemo(() => {
@@ -1612,6 +1621,12 @@ export function TextReaderPage() {
             return (
               <div key={`spread-wrap-${firstDp.page.sheet_number}-p${firstDp.partIndex}`} className="flex flex-col gap-5">
                 {coverBlock}
+                <span className="text-center text-xs text-muted tabular-nums font-semibold">
+                  Bentang {activeSpreadIdx + 1} / {spreadGroups.length} · Lembar {firstDp.page.sheet_number}
+                  {pair[1] && pair[1].page.sheet_number !== firstDp.page.sheet_number
+                    ? `–${pair[1].page.sheet_number}`
+                    : ""}
+                </span>
                 <div
                   dir="rtl"
                   className="grid grid-cols-1 lg:grid-cols-2 lg:gap-0 gap-6 items-stretch"
@@ -1633,12 +1648,6 @@ export function TextReaderPage() {
                   >
                     ← Halaman berikutnya
                   </button>
-                  <span className="text-xs text-muted tabular-nums font-semibold">
-                    Bentang {activeSpreadIdx + 1} / {spreadGroups.length} · Lembar {firstDp.page.sheet_number}
-                    {pair[1] && pair[1].page.sheet_number !== firstDp.page.sheet_number
-                      ? `–${pair[1].page.sheet_number}`
-                      : ""}
-                  </span>
                   <button
                     type="button"
                     disabled={activeSpreadIdx <= 0 && (sheets.length === 0 || sheets[0].sheet_number <= 1)}
