@@ -385,7 +385,8 @@ pub async fn recompute_counts_pg(pool: &PgPool) -> Result<()> {
     sqlx::query(
         "UPDATE corpus_books b
          SET total_digital_sheets = 0, has_digital_text = false
-         WHERE NOT EXISTS (SELECT 1 FROM corpus_pages p WHERE p.book_id = b.id)",
+         WHERE NOT EXISTS (SELECT 1 FROM corpus_pages p WHERE p.book_id = b.id)
+           AND b.source_info NOT LIKE 'r2:%'",
     )
     .execute(pool)
     .await?;
@@ -494,9 +495,11 @@ pub async fn load_corpus_metadata(pool: &PgPool) -> Result<(Vec<Fan>, Vec<Author
         });
     }
 
-    let total_pages: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM corpus_pages")
-        .fetch_one(pool)
-        .await?;
+    let total_pages: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(total_digital_sheets), 0)::bigint FROM corpus_books",
+    )
+    .fetch_one(pool)
+    .await?;
 
     Ok((fans, authors, books, total_pages.max(0) as usize))
 }

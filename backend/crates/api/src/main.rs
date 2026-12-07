@@ -5,6 +5,7 @@ mod handlers;
 mod integrations;
 mod jobs;
 mod pdf;
+mod r2;
 mod state;
 
 use std::net::{IpAddr, SocketAddr};

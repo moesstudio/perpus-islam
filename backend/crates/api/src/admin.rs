@@ -406,6 +406,16 @@ fn upsert_book_into_catalog(
 
     let book_id = format!("book-{}", &Uuid::new_v4().to_string()[..8]);
     let initial_count = input.initial_pages.len() as i32;
+    let source_info = input
+        .source_info
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Korpus Internal / Open Domain".to_string());
+    let is_r2 = source_info.starts_with("r2:");
+    let digital_sheets = if is_r2 {
+        input.total_pages.unwrap_or(initial_count).max(0)
+    } else {
+        initial_count
+    };
     let book = Book {
         id: book_id.clone(),
         slug,
@@ -419,12 +429,12 @@ fn upsert_book_into_catalog(
         fan_name: fan.name.clone(),
         mazhab,
         format_type: format_type.clone(),
-        has_digital_text: initial_count > 0 || format_type == "teks",
+        has_digital_text: digital_sheets > 0 || format_type == "teks",
         has_makna: format_type == "makna",
         access_tier: "free".to_string(),
         total_volumes: input.total_volumes.unwrap_or(1).max(1),
-        total_pages: input.total_pages.unwrap_or(initial_count.max(1)).max(1),
-        total_digital_sheets: initial_count,
+        total_pages: input.total_pages.unwrap_or(digital_sheets.max(1)).max(1),
+        total_digital_sheets: digital_sheets,
         edition_info: input
             .edition_info
             .filter(|s| !s.trim().is_empty())
@@ -433,15 +443,12 @@ fn upsert_book_into_catalog(
             .relation_note
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "Ditambahkan melalui Dashboard Super Admin".to_string()),
-        source_info: input
-            .source_info
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "Korpus Internal / Open Domain".to_string()),
+        source_info,
         license_note: input
             .license_note
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "Teks turats klasik domain publik — Gratis dibaca dan diunduh.".to_string()),
-        file_size_bytes: (initial_count.max(1) as u64) * 32_768,
+        file_size_bytes: (digital_sheets.max(1) as u64) * 32_768,
         cover_palette: input
             .cover_palette
             .filter(|s| !s.trim().is_empty())
@@ -499,17 +506,17 @@ fn resolve_or_create_author(
     name_arabic_opt: Option<&str>,
 ) -> Author {
     let lower = name_latin.to_lowercase();
+    let candidate_slug = slugify(name_latin);
     if let Some(existing) = authors
         .iter()
-        .find(|a| a.name_latin.to_lowercase() == lower)
+        .find(|a| a.name_latin.to_lowercase() == lower || a.slug == candidate_slug)
         .cloned()
     {
         return existing;
     }
-    let slug = slugify(name_latin);
     let author = Author {
         id: format!("auth-{}", &Uuid::new_v4().to_string()[..8]),
-        slug,
+        slug: candidate_slug,
         name_latin: name_latin.to_string(),
         name_arabic: name_arabic_opt
             .map(str::trim)
@@ -526,17 +533,17 @@ fn resolve_or_create_author(
 
 fn resolve_or_create_fan(fans: &mut Vec<Fan>, fan_name: &str) -> Fan {
     let lower = fan_name.to_lowercase();
+    let candidate_slug = slugify(fan_name);
     if let Some(existing) = fans
         .iter()
-        .find(|f| f.name.to_lowercase() == lower || f.slug == lower)
+        .find(|f| f.name.to_lowercase() == lower || f.slug == lower || f.slug == candidate_slug)
         .cloned()
     {
         return existing;
     }
-    let slug = slugify(fan_name);
     let fan = Fan {
         id: format!("fan-{}", &Uuid::new_v4().to_string()[..8]),
-        slug,
+        slug: candidate_slug,
         name: fan_name.to_string(),
         sort_order: (fans.len() + 1) as i32,
         color_token: "emerald".to_string(),

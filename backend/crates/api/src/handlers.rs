@@ -6,7 +6,7 @@ use argon2::Argon2;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{ACCEPT_RANGES, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_TYPE, COOKIE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -175,6 +175,7 @@ pub async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "ok": db_status != "postgres_degraded",
         "service": "turats-api",
         "database": db_status,
+        "r2_configured": cfg.r2_public_base_url.is_some(),
         "llm_configured": cfg.llm_configured(),
         "oauth_google_configured": cfg.google_oauth_configured(),
         "payment_provider": cfg.payment_provider,
@@ -975,7 +976,23 @@ pub async fn get_book_sheets(
             .unwrap_or(1)
     };
 
-    let (sheets, total_sheets, current_sheet, chapters) = if let Some(pool) = &state.db_pool {
+    let (sheets, total_sheets, current_sheet, chapters) = if crate::r2::is_r2_book(&book) {
+        if let Some(base) = &state.config.r2_public_base_url {
+            let req_sheet = query.sheet.unwrap_or(last_sheet).max(1);
+            let (sheets, total, r2_chapters) =
+                crate::r2::fetch_r2_pages_window(base, &book.slug, req_sheet)
+                    .await
+                    .map_err(|e| bad_req(format!("Gagal memuat lembaran kitab dari R2: {e}")))?;
+            let chapters: Vec<serde_json::Value> = r2_chapters
+                .into_iter()
+                .map(|c| serde_json::json!({ "title": c.title, "sheet": c.sheet, "page": c.page }))
+                .collect();
+            let current = req_sheet.clamp(1, total.max(1));
+            (sheets, total.max(1), current, chapters)
+        } else {
+            return Err(bad_req("Storage Cloudflare R2 belum dikonfigurasi."));
+        }
+    } else if let Some(pool) = &state.db_pool {
         let req_sheet = query.sheet.unwrap_or(last_sheet).max(1);
         let (sheets, total) = crate::db::fetch_book_pages_window(pool, &book.id, req_sheet, 20)
             .await
@@ -1051,7 +1068,15 @@ pub async fn translate_sheet(
         require_book_access(&user, &book)?;
         book
     };
-    let page = if let Some(pool) = &state.db_pool {
+    let page = if crate::r2::is_r2_book(&book) {
+        let Some(base) = &state.config.r2_public_base_url else {
+            return Err(bad_req("Storage Cloudflare R2 belum dikonfigurasi."));
+        };
+        crate::r2::fetch_r2_sheet(base, &book.slug, sheet)
+            .await
+            .map_err(|e| bad_req(format!("Gagal membaca lembar dari R2: {e}")))?
+            .ok_or_else(|| not_found("Lembar tidak ditemukan."))?
+    } else if let Some(pool) = &state.db_pool {
         crate::db::fetch_book_sheet(pool, &book.id, sheet)
             .await
             .map_err(|e| bad_req(format!("Gagal membaca lembar: {e}")))?
@@ -1116,7 +1141,7 @@ pub async fn vocalize_sheet_harakat(
     Path((slug, sheet)): Path<(String, i32)>,
 ) -> Result<impl IntoResponse, ApiErr> {
     let user = require_user(&state, &headers).await?;
-    let book_id = {
+    let (book_id, is_r2) = {
         let cat = state.catalog.read().await;
         let book = cat
             .books
@@ -1124,9 +1149,17 @@ pub async fn vocalize_sheet_harakat(
             .find(|b| b.slug == slug)
             .ok_or_else(|| not_found("Kitab tidak ditemukan."))?;
         require_book_access(&user, book)?;
-        book.id.clone()
+        (book.id.clone(), crate::r2::is_r2_book(book))
     };
-    let page = if let Some(pool) = &state.db_pool {
+    let page = if is_r2 {
+        let Some(base) = &state.config.r2_public_base_url else {
+            return Err(bad_req("Storage Cloudflare R2 belum dikonfigurasi."));
+        };
+        crate::r2::fetch_r2_sheet(base, &slug, sheet)
+            .await
+            .map_err(|e| bad_req(format!("Gagal membaca lembar dari R2: {e}")))?
+            .ok_or_else(|| not_found("Lembar tidak ditemukan."))?
+    } else if let Some(pool) = &state.db_pool {
         crate::db::fetch_book_sheet(pool, &book_id, sheet)
             .await
             .map_err(|e| bad_req(format!("Gagal membaca lembar: {e}")))?
@@ -1196,15 +1229,29 @@ pub async fn map_book_chapters(
     if user.tier != "pro" && user.role != "super_admin" {
         return Err(forbidden("Pemetaan pasal otomatis tersedia untuk akun Pro."));
     }
-    let book_id = {
+    let (book_id, is_r2) = {
         let cat = state.catalog.read().await;
         cat.books
             .iter()
             .find(|b| b.slug == slug)
-            .map(|b| b.id.clone())
+            .map(|b| (b.id.clone(), crate::r2::is_r2_book(b)))
             .ok_or_else(|| not_found("Kitab tidak ditemukan."))?
     };
-    let chapters: Vec<serde_json::Value> = if let Some(pool) = &state.db_pool {
+    let chapters: Vec<serde_json::Value> = if is_r2 {
+        if let Some(base) = &state.config.r2_public_base_url {
+            crate::r2::fetch_r2_meta(base, &slug)
+                .await
+                .map(|m| {
+                    m.chapters
+                        .into_iter()
+                        .map(|c| serde_json::json!({ "title": c.title, "sheet": c.sheet, "page": c.page }))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    } else if let Some(pool) = &state.db_pool {
         crate::db::fetch_book_chapters(pool, &book_id)
             .await
             .unwrap_or_default()
@@ -1251,7 +1298,16 @@ pub async fn get_book_pdf_info(
         require_book_access(&user, &book)?;
         book
     };
-    let (pages, total_pages) = if let Some(pool) = &state.db_pool {
+    let (pages, total_pages) = if crate::r2::is_r2_book(&book) {
+        if let Some(base) = &state.config.r2_public_base_url {
+            let (pages, total, _) = crate::r2::fetch_r2_pages_window(base, &book.slug, 1)
+                .await
+                .map_err(|e| bad_req(format!("Gagal membaca halaman PDF dari R2: {e}")))?;
+            (pages, total.max(0) as usize)
+        } else {
+            (Vec::new(), book.total_digital_sheets.max(0) as usize)
+        }
+    } else if let Some(pool) = &state.db_pool {
         let (pages, total) = crate::db::fetch_book_pages_window(pool, &book.id, 1, 60)
             .await
             .map_err(|e| bad_req(format!("Gagal membaca halaman PDF: {e}")))?;
@@ -1276,13 +1332,14 @@ pub async fn get_book_pdf_info(
         }
     }
 
-    let (pdf_url, pdf_source) = match &state.config.r2_public_base_url {
-        Some(base) => (
-            format!("{}/{}.pdf", base.trim_end_matches('/'), book.slug),
-            "r2",
-        ),
-        None => (format!("/api/v1/books/{}/pdf", book.slug), "local_generated"),
-    };
+    let (pdf_url, pdf_source) = (
+        format!("/api/v1/books/{}/pdf", book.slug),
+        if crate::r2::is_r2_book(&book) {
+            "r2_generated"
+        } else {
+            "local_generated"
+        },
+    );
 
     Ok(Json(serde_json::json!({
         "book": book,
@@ -1312,7 +1369,16 @@ pub async fn stream_book_pdf(
         require_book_access(&user, &book)?;
         book
     };
-    let pages = if let Some(pool) = &state.db_pool {
+    let pages = if crate::r2::is_r2_book(&book) {
+        if let Some(base) = &state.config.r2_public_base_url {
+            let (pages, _, _) = crate::r2::fetch_r2_pages_window(base, &book.slug, 1)
+                .await
+                .map_err(|e| bad_req(format!("Gagal membuat PDF dari R2: {e}")))?;
+            pages
+        } else {
+            return Err(bad_req("Storage Cloudflare R2 belum dikonfigurasi."));
+        }
+    } else if let Some(pool) = &state.db_pool {
         let (pages, _) = crate::db::fetch_book_pages_window(pool, &book.id, 1, 60)
             .await
             .map_err(|e| bad_req(format!("Gagal membuat PDF: {e}")))?;
@@ -1333,11 +1399,6 @@ pub async fn stream_book_pdf(
             u.download_quota_used += 1;
             state.persist_snapshot(&store);
         }
-    }
-
-    if let Some(base) = &state.config.r2_public_base_url {
-        let target = format!("{}/{}.pdf", base.trim_end_matches('/'), book.slug);
-        return Ok(Redirect::temporary(&target).into_response());
     }
 
     let page_refs: Vec<&turats_core::models::BookPage> = pages.iter().collect();
