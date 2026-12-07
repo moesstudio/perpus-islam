@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -25,6 +27,8 @@ from pathlib import Path
 from typing import Any
 
 USER_AGENT = "PerpusIslamCorpusImporter/1.0"
+CACHE_DIR: Path | None = Path("/tmp/perpus_corpus_cache")
+CACHE_LOCK = threading.Lock()
 
 # Normalisasi Arab identik dengan backend/crates/core/src/arabic.rs
 RE_HARAKAT_TATWEEL = re.compile(r"[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640\u200f\u200e]")
@@ -48,16 +52,34 @@ def normalize_arabic(text: str) -> str:
     return RE_SPACES.sub(" ", s).strip()
 
 
-def fetch_json(url: str, timeout: int = 45, retries: int = 4) -> Any:
+def fetch_json(url: str, timeout: int = 45, retries: int = 5) -> Any:
+    cache_path: Path | None = None
+    if CACHE_DIR is not None:
+        key = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24]
+        cache_path = CACHE_DIR / f"{key}.json"
+        if cache_path.exists():
+            try:
+                return json.loads(cache_path.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+
     last_err: Exception | None = None
     for attempt in range(retries):
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
+                raw = resp.read().decode("utf-8")
+                parsed = json.loads(raw)
+                if cache_path is not None:
+                    with CACHE_LOCK:
+                        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                        tmp = cache_path.with_suffix(f".{threading.get_ident()}.tmp")
+                        tmp.write_text(raw, encoding="utf-8")
+                        tmp.replace(cache_path)
+                return parsed
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
             last_err = exc
-            time.sleep(0.8 * (attempt + 1))
+            time.sleep(1.0 * (attempt + 1))
     raise RuntimeError(f"Gagal mengunduh {url}: {last_err}")
 
 
@@ -200,8 +222,8 @@ def build_fawaz_hadith_books() -> list[tuple[dict[str, Any], list[dict[str, Any]
         ("book-nasai-full", "sunan-an-nasai-lengkap", "Sunan an-Nasa'i (Lengkap)", "سنن النسائي", "auth-nasai", "imam-an-nasai", "Imam an-Nasa'i", "الإمام النسائي", "ara-nasai", "ind-nasai", 20, 7100, False),
         ("book-ibnmajah-full", "sunan-ibnu-majah-lengkap", "Sunan Ibnu Majah (Lengkap)", "سنن ابن ماجه", "auth-ibnmajah", "imam-ibnu-majah", "Imam Ibnu Majah", "الإمام ابن ماجه", "ara-ibnmajah", "ind-ibnmajah", 20, 7000, False),
         ("book-malik-full", "muwaththa-malik-lengkap", "Al-Muwaththa' Imam Malik (Lengkap)", "موطأ الإمام مالك", "auth-malik", "imam-malik", "Imam Malik bin Anas", "الإمام مالك بن أنس", "ara-malik", "ind-malik", 20, 6900, False),
-        ("book-nawawi40-full", "arbain-nawawi-lengkap", "Al-Arba'in an-Nawawiyah (42 Hadits)", "الأربعون النووية", "auth-nawawi", "imam-an-nawawi", "Imam an-Nawawi", "الإمام النووي", "ara-nawawi", None, 7, 8400, False),
-        ("book-qudsi40-full", "hadits-qudsi-40", "Al-Ahadits al-Qudsiyyah (40 Hadits)", "الأحاديث القدسية", "auth-nawawi", "imam-an-nawawi", "Imam an-Nawawi", "الإمام النووي", "ara-qudsi", None, 10, 6200, False),
+        ("book-nawawi40-full", "arbain-nawawi-lengkap", "Al-Arba'in an-Nawawiyah (42 Hadits)", "الأربعون النووية", "auth-nawawi", "imam-an-nawawi", "Imam Yahya bin Syaraf an-Nawawi", "الإمام النووي", "ara-nawawi", None, 7, 8400, False),
+        ("book-qudsi40-full", "hadits-qudsi-40", "Al-Ahadits al-Qudsiyyah (40 Hadits)", "الأحاديث القدسية", "auth-nawawi", "imam-an-nawawi", "Imam Yahya bin Syaraf an-Nawawi", "الإمام النووي", "ara-qudsi", None, 10, 6200, False),
         ("book-dehlawi40-full", "arbain-syah-waliyullah", "Al-Arba'in ad-Dihlawi (40 Hadits)", "الأربعون الدهلوية", "auth-dehlawi", "syah-waliyullah-ad-dihlawi", "Syah Waliyullah ad-Dihlawi", "شاه ولي الله الدهلوي", "ara-dehlawi", None, 10, 5200, False),
     ]
 
@@ -222,12 +244,12 @@ def build_fawaz_hadith_books() -> list[tuple[dict[str, Any], list[dict[str, Any]
         read_count,
         featured,
     ) in specs:
-        ara_url = f"https://cdn.jsdelivr.net/gh/fawazahmed0/hadith-api@1/editions/{ara_ed}.min.json"
+        ara_url = f"https://raw.githubusercontent.com/fawazahmed0/hadith-api/1/editions/{ara_ed}.min.json"
         ara_data = fetch_json(ara_url, timeout=60)
         ind_map: dict[str, str] = {}
         if ind_ed:
             try:
-                ind_url = f"https://cdn.jsdelivr.net/gh/fawazahmed0/hadith-api@1/editions/{ind_ed}.min.json"
+                ind_url = f"https://raw.githubusercontent.com/fawazahmed0/hadith-api/1/editions/{ind_ed}.min.json"
                 ind_data = fetch_json(ind_url, timeout=60)
                 for h in ind_data.get("hadiths", []):
                     ind_map[str(h.get("hadithnumber", ""))] = str(h.get("text", "")).strip()
@@ -302,7 +324,7 @@ def build_fawaz_hadith_books() -> list[tuple[dict[str, Any], list[dict[str, Any]
 
 def build_ahmedbaset_hadith_books() -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
     specs = [
-        ("book-riyadush-full", "riyadush-shalihin-lengkap", "Riyadush Shalihin (Lengkap)", "رياض الصالحين", "auth-nawawi", "imam-an-nawawi", "Imam an-Nawawi", "الإمام النووي", "other_books/riyad_assalihin.json", "hadits", "syafii", 15, 8950, True),
+        ("book-riyadush-full", "riyadush-shalihin-lengkap", "Riyadush Shalihin (Lengkap)", "رياض الصالحين", "auth-nawawi", "imam-an-nawawi", "Imam Yahya bin Syaraf an-Nawawi", "الإمام النووي", "other_books/riyad_assalihin.json", "hadits", "syafii", 15, 8950, True),
         ("book-bulughul-full", "bulughul-maram-lengkap", "Bulughul Maram (Lengkap)", "بلوغ المرام من أدلة الأحكام", "auth-ibnuhajar", "ibnu-hajar-al-asqalani", "Imam Ibnu Hajar al-Asqalani", "الحافظ ابن حجر العسقلاني", "other_books/bulugh_almaram.json", "fikih", "syafii", 15, 8600, True),
         ("book-adabmufrad-full", "al-adab-al-mufrad-lengkap", "Al-Adab al-Mufrad (Lengkap)", "الأدب المفرد", "auth-bukhari", "imam-al-bukhari", "Imam al-Bukhari", "الإمام البخاري", "other_books/aladab_almufrad.json", "tasawuf", "general", 15, 6800, False),
         ("book-darimi-full", "sunan-ad-darimi-lengkap", "Sunan ad-Darimi (Lengkap)", "سنن الدارمي", "auth-darimi", "imam-ad-darimi", "Imam ad-Darimi", "الإمام الدارمي", "the_9_books/darimi.json", "hadits", "general", 20, 6400, False),
@@ -326,7 +348,7 @@ def build_ahmedbaset_hadith_books() -> list[tuple[dict[str, Any], list[dict[str,
         read_count,
         featured,
     ) in specs:
-        url = f"https://cdn.jsdelivr.net/gh/AhmedBaset/hadith-json@main/db/by_book/{rel_path}"
+        url = f"https://raw.githubusercontent.com/AhmedBaset/hadith-json/main/db/by_book/{rel_path}"
         data = fetch_json(url, timeout=60)
         ch_map = {c["id"]: c.get("arabic") or c.get("english") or "" for c in data.get("chapters", [])}
         hadiths = [h for h in data.get("hadiths", []) if str(h.get("arabic", "")).strip()]
@@ -544,7 +566,7 @@ def api_request_json(
                 time.sleep(1.5 * (2**attempt))
                 continue
             raise RuntimeError(f"HTTP {exc.code} {url}: {err_body[:300]}") from exc
-        except (urllib.error.URLError, TimeoutError) as exc:
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
             last_err = exc
             if attempt + 1 < retries:
                 time.sleep(1.5 * (2**attempt))
@@ -586,6 +608,11 @@ def import_via_api(
         if existing and int(existing.get("total_digital_sheets", 0)) >= total_sheets:
             print(f"  [SKIP] {book['title_latin']} sudah lengkap ({existing['total_digital_sheets']}/{total_sheets} lembar).")
             continue
+
+        if existing and int(existing.get("total_digital_sheets", 0)) == 0:
+            print(f"  [RESET] {book['title_latin']} (0/{total_sheets}) -> membersihkan entri kosong...")
+            api_request_json("DELETE", f"{base}/api/v1/admin/books/{existing['id']}", token=token)
+            existing = None
 
         if existing:
             book_id = existing["id"]
@@ -684,7 +711,15 @@ def main() -> int:
         default=25,
         help="Jumlah lembar per request bulk upload (default: 25)",
     )
+    parser.add_argument(
+        "--cache-dir",
+        default="/tmp/perpus_corpus_cache",
+        help="Direktori cache sementara hasil unduhan JSON (kosongkan untuk menonaktifkan)",
+    )
     args = parser.parse_args()
+
+    global CACHE_DIR
+    CACHE_DIR = Path(args.cache_dir) if args.cache_dir else None
 
     if not args.emit_sql_dir and not args.api_url:
         parser.error("Pilih minimal satu mode: --api-url <URL> atau --emit-sql-dir <DIR>")
