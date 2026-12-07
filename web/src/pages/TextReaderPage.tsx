@@ -131,6 +131,87 @@ function sanitizeArabicText(raw: string): string {
   return paragraphs.join("\n").trim();
 }
 
+interface DisplaySegment {
+  text: string;
+  sentenceIdx: number;
+  trailingComma: boolean;
+}
+
+interface DisplayPage {
+  page: BookPage;
+  partIndex: number;
+  partTotal: number;
+  segments: DisplaySegment[];
+}
+
+function splitLongSegment(text: string, sentenceIdx: number, hasCommaAfter: boolean, maxChars: number): DisplaySegment[] {
+  const words = text.split(/\s+/).filter(Boolean);
+  if (words.length <= 1) {
+    return [{ text, sentenceIdx, trailingComma: hasCommaAfter }];
+  }
+  const out: DisplaySegment[] = [];
+  let buf = "";
+  for (const w of words) {
+    if (buf && buf.length + 1 + w.length > maxChars) {
+      out.push({ text: buf, sentenceIdx, trailingComma: false });
+      buf = w;
+    } else {
+      buf = buf ? `${buf} ${w}` : w;
+    }
+  }
+  if (buf) {
+    out.push({ text: buf, sentenceIdx, trailingComma: hasCommaAfter });
+  }
+  return out;
+}
+
+function splitSheetIntoDisplayPages(page: BookPage, arabicText: string, maxChars: number): DisplayPage[] {
+  const rawSentences = arabicText.split("،").filter((s) => s.trim().length > 0);
+  if (rawSentences.length === 0) {
+    return [{ page, partIndex: 0, partTotal: 1, segments: [] }];
+  }
+
+  const allSegments: DisplaySegment[] = [];
+  rawSentences.forEach((seg, idx) => {
+    const hasCommaAfter = idx < rawSentences.length - 1;
+    if (seg.length <= maxChars) {
+      allSegments.push({ text: seg, sentenceIdx: idx, trailingComma: hasCommaAfter });
+    } else {
+      allSegments.push(...splitLongSegment(seg, idx, hasCommaAfter, maxChars));
+    }
+  });
+
+  if (arabicText.length <= maxChars) {
+    return [{ page, partIndex: 0, partTotal: 1, segments: allSegments }];
+  }
+
+  const buckets: DisplaySegment[][] = [];
+  let currBucket: DisplaySegment[] = [];
+  let currLen = 0;
+
+  for (const seg of allSegments) {
+    const segLen = seg.text.length + (seg.trailingComma ? 1 : 0);
+    if (currBucket.length > 0 && currLen + segLen > maxChars) {
+      buckets.push(currBucket);
+      currBucket = [seg];
+      currLen = segLen;
+    } else {
+      currBucket.push(seg);
+      currLen += segLen;
+    }
+  }
+  if (currBucket.length > 0) {
+    buckets.push(currBucket);
+  }
+
+  return buckets.map((segments, idx) => ({
+    page,
+    partIndex: idx,
+    partTotal: buckets.length,
+    segments,
+  }));
+}
+
 export function TextReaderPage() {
   const { slug } = useParams<{ slug: string }>();
   const [searchParams] = useSearchParams();
@@ -171,6 +252,7 @@ export function TextReaderPage() {
       return "single";
     }
   });
+  const [activeSpreadIdx, setActiveSpreadIdx] = useState(0);
   const [tocQuery, setTocQuery] = useState("");
   const [serverVolumes, setServerVolumes] = useState<VolumeEntry[]>([]);
   const [selectedVolume, setSelectedVolume] = useState<number | "all">("all");
@@ -389,8 +471,16 @@ export function TextReaderPage() {
     const clamped = Math.max(1, Math.min(totalSheets, target));
     setCurrentSheet(clamped);
     if (sheets.some((s) => s.sheet_number === clamped)) {
-      const el = document.getElementById(`sheet-${clamped}`);
-      if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+      if (spreadMode === "spread") {
+        const foundIdx = spreadGroups.findIndex((grp) =>
+          grp.some((dp) => dp.page.sheet_number === clamped && dp.partIndex === 0)
+        );
+        if (foundIdx >= 0) setActiveSpreadIdx(foundIdx);
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      } else {
+        const el = document.getElementById(`sheet-${clamped}`);
+        if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
       return;
     }
     if (!slug) return;
@@ -407,7 +497,11 @@ export function TextReaderPage() {
         setServerChapters(res.chapters);
       }
       requestAnimationFrame(() => {
-        document.getElementById(`sheet-${clamped}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+        if (spreadMode !== "spread") {
+          document.getElementById(`sheet-${clamped}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+        } else {
+          window.scrollTo({ top: 0, behavior: "smooth" });
+        }
       });
     } catch (e) {
       setError(e instanceof Error ? e.message : "Gagal memuat rentang lembar kitab.");
@@ -672,11 +766,14 @@ export function TextReaderPage() {
       ? "font-arabic-naskh"
       : "font-arabic-uthmanic";
 
-  const fontSizeRem = (1.4 * (preferences.arabic_font_scale_pct / 100)).toFixed(3);
+  const isSpread = spreadMode === "spread";
+  const fontSizeRem = (
+    (isSpread ? 1.24 : 1.38) *
+    (preferences.arabic_font_scale_pct / 100)
+  ).toFixed(3);
   const progressPct = totalSheets > 0 ? Math.min(100, Math.round((currentSheet / totalSheets) * 100)) : 0;
   const activeVol = activePageMeta?.volume_number || 1;
   const hasAnyTranslation = splitTranslation && Object.keys(translations).length > 0;
-  const isSpread = spreadMode === "spread";
 
   const volumeStartSheets = useMemo(() => {
     const map = new Map<number, number>();
@@ -728,16 +825,36 @@ export function TextReaderPage() {
     return map;
   }, [chapterItems, sheets, volumeStartSheets]);
 
-  const sheetPairs = useMemo(() => {
-    const groups: BookPage[][] = [];
+  const maxCharsPerPage = isSpread ? 760 : 1150;
+
+  const displayPages = useMemo(() => {
+    const out: DisplayPage[] = [];
+    for (const page of sheets) {
+      const useCachedHarakat =
+        preferences.prefer_harakat && Boolean(page.content_with_harakat_cached);
+      const rawText =
+        vocalized[page.sheet_number] ||
+        (useCachedHarakat ? page.content_with_harakat_cached : page.content_arabic_raw);
+      const arabicText = sanitizeArabicText(rawText);
+      out.push(...splitSheetIntoDisplayPages(page, arabicText, maxCharsPerPage));
+    }
+    return out;
+  }, [sheets, vocalized, preferences.prefer_harakat, maxCharsPerPage]);
+
+  const spreadGroups = useMemo(() => {
+    const groups: DisplayPage[][] = [];
     if (!isSpread) {
-      for (const s of sheets) groups.push([s]);
+      for (const dp of displayPages) groups.push([dp]);
     } else {
       let i = 0;
-      while (i < sheets.length) {
-        const first = sheets[i];
-        const second = sheets[i + 1];
-        if (second && !volumeStartSheets.has(second.sheet_number)) {
+      while (i < displayPages.length) {
+        const first = displayPages[i];
+        const second = displayPages[i + 1];
+        const secondStartsNewVol =
+          second &&
+          second.partIndex === 0 &&
+          volumeStartSheets.has(second.page.sheet_number);
+        if (second && !secondStartsNewVol) {
           groups.push([first, second]);
           i += 2;
         } else {
@@ -747,7 +864,66 @@ export function TextReaderPage() {
       }
     }
     return groups;
-  }, [sheets, isSpread, volumeStartSheets]);
+  }, [displayPages, isSpread, volumeStartSheets]);
+
+  // Sinkronkan activeSpreadIdx saat currentSheet berubah oleh pencarian, modal lompat, atau pergantian window
+  useEffect(() => {
+    if (!isSpread || spreadGroups.length === 0) return;
+    const targetIdx = spreadGroups.findIndex((grp) =>
+      grp.some((dp) => dp.page.sheet_number === currentSheet && dp.partIndex === 0)
+    );
+    if (targetIdx >= 0) {
+      setActiveSpreadIdx(targetIdx);
+    } else if (activeSpreadIdx >= spreadGroups.length) {
+      setActiveSpreadIdx(0);
+    }
+  }, [isSpread, sheets, spreadGroups.length]);
+
+  const goPrevSpread = () => {
+    if (activeSpreadIdx > 0) {
+      const prevIdx = activeSpreadIdx - 1;
+      setActiveSpreadIdx(prevIdx);
+      const firstInPrev = spreadGroups[prevIdx]?.[0];
+      if (firstInPrev) setCurrentSheet(firstInPrev.page.sheet_number);
+    } else if (sheets.length > 0 && sheets[0].sheet_number > 1) {
+      scrollToSheet(Math.max(1, sheets[0].sheet_number - 1));
+    }
+  };
+
+  const goNextSpread = () => {
+    if (activeSpreadIdx < spreadGroups.length - 1) {
+      const nextIdx = activeSpreadIdx + 1;
+      setActiveSpreadIdx(nextIdx);
+      const firstInNext = spreadGroups[nextIdx]?.[0];
+      if (firstInNext) setCurrentSheet(firstInNext.page.sheet_number);
+    } else if (sheets.length > 0 && sheets[sheets.length - 1].sheet_number < totalSheets) {
+      scrollToSheet(Math.min(totalSheets, sheets[sheets.length - 1].sheet_number + 1));
+    }
+  };
+
+  useEffect(() => {
+    if (!isSpread) return;
+    const onArrow = (e: KeyboardEvent) => {
+      if (tocOpen || settingsOpen || jumpOpen || searchOpen) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        goNextSpread();
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        goPrevSpread();
+      }
+    };
+    window.addEventListener("keydown", onArrow);
+    return () => window.removeEventListener("keydown", onArrow);
+  }, [isSpread, activeSpreadIdx, spreadGroups, sheets, totalSheets, tocOpen, settingsOpen, jumpOpen, searchOpen]);
+
+  const visibleSpreadGroups = useMemo(() => {
+    if (!isSpread) return spreadGroups;
+    const idx = Math.max(0, Math.min(spreadGroups.length - 1, activeSpreadIdx));
+    return spreadGroups[idx] ? [spreadGroups[idx]] : [];
+  }, [isSpread, spreadGroups, activeSpreadIdx]);
 
   return (
     <div className="min-h-dvh bg-bg text-text pb-28">
@@ -974,41 +1150,42 @@ export function TextReaderPage() {
         )}
 
         {!loading &&
-          sheetPairs.map((pair) => {
-            const pairVolStart = volumeStartSheets.get(pair[0].sheet_number);
+          visibleSpreadGroups.map((pair) => {
+            const firstDp = pair[0];
+            const pairVolStart =
+              firstDp.partIndex === 0 ? volumeStartSheets.get(firstDp.page.sheet_number) : undefined;
             const totalVolCount = Math.max(book?.total_volumes || 1, serverVolumes.length || 1);
 
-            const renderCard = (page: BookPage, spreadSide?: "right" | "left") => {
-              const useCachedHarakat =
-                preferences.prefer_harakat && Boolean(page.content_with_harakat_cached);
-              const rawText =
-                vocalized[page.sheet_number] ||
-                (useCachedHarakat ? page.content_with_harakat_cached : page.content_arabic_raw);
-              const arabicText = sanitizeArabicText(rawText);
-              const sentences = arabicText.split("،").filter((s) => s.trim().length > 0);
+            const renderCard = (dp: DisplayPage, spreadSide?: "right" | "left") => {
+              const { page, partIndex, partTotal, segments } = dp;
+              const isFirstPart = partIndex === 0;
+              const isLastPart = partIndex === partTotal - 1;
               const isSheetSaved = savedSheet === page.sheet_number;
+              const joinedSegText = segments.map((s) => s.text).join(" ");
               const hasSearchMatch =
                 Boolean(normalizedQuery) &&
-                normalizeArabicForSearch(arabicText).includes(normalizedQuery);
-              const hasTrans = Boolean(translations[page.sheet_number]);
+                normalizeArabicForSearch(joinedSegText).includes(normalizedQuery);
+              const hasTrans = isLastPart && Boolean(translations[page.sheet_number]);
               const showSplitCard = !isSpread && splitTranslation && hasTrans;
-              const bigChapterTitle = chapterHeadingBySheet.get(page.sheet_number);
+              const bigChapterTitle = isFirstPart ? chapterHeadingBySheet.get(page.sheet_number) : undefined;
               const bigChapterArabic = bigChapterTitle ? /[\u0600-\u06FF]/.test(bigChapterTitle) : false;
               const spreadEdgeCls =
                 spreadSide === "right"
-                  ? "lg:rounded-l-none lg:shadow-[inset_16px_0_24px_-18px_rgba(0,0,0,0.35)]"
+                  ? "lg:rounded-l-none lg:min-h-[calc(100dvh-13.5rem)] lg:shadow-[inset_16px_0_24px_-18px_rgba(0,0,0,0.35)]"
                   : spreadSide === "left"
-                  ? "lg:rounded-r-none lg:border-r-0 lg:shadow-[inset_-16px_0_24px_-18px_rgba(0,0,0,0.35)]"
+                  ? "lg:rounded-r-none lg:min-h-[calc(100dvh-13.5rem)] lg:border-r-0 lg:shadow-[inset_-16px_0_24px_-18px_rgba(0,0,0,0.35)]"
                   : "";
 
               return (
                 <article
-                  id={`sheet-${page.sheet_number}`}
+                  id={isFirstPart ? `sheet-${page.sheet_number}` : `sheet-${page.sheet_number}-p${partIndex + 1}`}
                   data-sheet-number={page.sheet_number}
-                  key={page.id}
+                  key={`${page.id}-p${partIndex}`}
                   dir="ltr"
                   onMouseEnter={() => setCurrentSheet(page.sheet_number)}
-                  className={`bg-paper-reader border rounded-xl p-6 sm:p-8 shadow-card flex flex-col justify-between gap-5 transition-colors ${spreadEdgeCls} ${
+                  className={`bg-paper-reader border rounded-xl ${
+                    isSpread ? "p-5 sm:p-6" : "p-6 sm:p-8"
+                  } shadow-card flex flex-col justify-between gap-4 transition-colors ${spreadEdgeCls} ${
                     hasSearchMatch
                       ? "border-gold ring-2 ring-gold/30"
                       : isSheetSaved
@@ -1016,24 +1193,25 @@ export function TextReaderPage() {
                       : "border-border"
                   }`}
                 >
-                  <div className="flex flex-col gap-5">
+                  <div className="flex flex-col gap-4">
                     {/* Header berjalan tiap lembar */}
-                    <div className="flex items-center justify-between gap-3 pb-3 border-b border-gold/25 text-xs text-muted">
+                    <div className="flex items-center justify-between gap-3 pb-2.5 border-b border-gold/25 text-xs text-muted">
                       <span
                         lang={/[\u0600-\u06FF]/.test(page.chapter_title) ? "ar" : "id"}
                         dir={/[\u0600-\u06FF]/.test(page.chapter_title) ? "rtl" : "ltr"}
                         className="font-arabic-uthmanic truncate"
                       >
                         {page.chapter_title}
+                        {partTotal > 1 ? ` · (${partIndex + 1}/${partTotal})` : ""}
                       </span>
                       <span lang="ar" dir="rtl" className="font-arabic-uthmanic shrink-0 text-gold">
                         {book?.title_arabic}
                       </span>
                     </div>
 
-                    {/* Judul Besar Per Bab (berornamen garis emas & tanpa tag <p> agar E2E #sheet-1 p span tetap presisi) */}
+                    {/* Judul Besar Per Bab (hanya muncul di bagian pertama lembar awal bab) */}
                     {bigChapterTitle && (
-                      <div className="rounded-lg border border-gold/35 bg-gold-surface/70 px-4 py-3.5 text-center flex flex-col items-center gap-2">
+                      <div className="rounded-lg border border-gold/35 bg-gold-surface/70 px-4 py-3 text-center flex flex-col items-center gap-1.5">
                         <div className="flex items-center gap-2 opacity-80" aria-hidden="true">
                           <span className="h-px w-8 bg-gold/60" />
                           <span className="w-1.5 h-1.5 rotate-45 bg-gold" />
@@ -1044,8 +1222,10 @@ export function TextReaderPage() {
                           dir={bigChapterArabic ? "rtl" : "ltr"}
                           className={`${
                             bigChapterArabic
-                              ? "font-arabic-uthmanic text-xl sm:text-2xl"
-                              : "font-display text-lg sm:text-xl"
+                              ? isSpread
+                                ? "font-arabic-uthmanic text-lg sm:text-xl"
+                                : "font-arabic-uthmanic text-xl sm:text-2xl"
+                              : "font-display text-base sm:text-lg"
                           } font-bold text-gold m-0 leading-snug`}
                         >
                           {bigChapterTitle}
@@ -1064,34 +1244,34 @@ export function TextReaderPage() {
                         <p
                           lang="ar"
                           dir="rtl"
-                          style={{ fontSize: `${fontSizeRem}rem`, lineHeight: 2.25 }}
+                          style={{ fontSize: `${fontSizeRem}rem`, lineHeight: isSpread ? 2.05 : 2.22 }}
                           className={`${fontClass} text-text m-0 text-justify [text-align-last:right] whitespace-pre-line`}
                         >
-                          {sentences.map((seg, idx) => {
+                          {segments.map((seg, idx) => {
                             const hl = highlights.find(
                               (h) =>
                                 h.page_or_sheet_number === page.sheet_number &&
-                                (h.selection_payload as { sentenceIdx?: number }).sentenceIdx === idx
+                                (h.selection_payload as { sentenceIdx?: number }).sentenceIdx === seg.sentenceIdx
                             );
                             const colorCls = hl ? `stabilo-${hl.color}` : "";
                             const matchSeg =
                               normalizedQuery &&
-                              normalizeArabicForSearch(seg).includes(normalizedQuery);
+                              normalizeArabicForSearch(seg.text).includes(normalizedQuery);
                             return (
                               <span
-                                key={idx}
-                                onClick={() => handleWordOrSentenceClick(page.sheet_number, idx)}
+                                key={`${seg.sentenceIdx}-${idx}`}
+                                onClick={() => handleWordOrSentenceClick(page.sheet_number, seg.sentenceIdx)}
                                 className={`${colorCls} ${
                                   matchSeg && !colorCls ? "bg-gold-surface ring-1 ring-gold/50 rounded-sm px-0.5" : ""
                                 } ${dockOpen ? "cursor-pointer rounded-sm px-0.5" : ""}`}
                               >
-                                {seg}
-                                {idx < sentences.length - 1 ? "،" : ""}
+                                {seg.text}
+                                {seg.trailingComma ? "،" : " "}
                               </span>
                             );
                           })}
                         </p>
-                        {vocalized[page.sheet_number] && (
+                        {isLastPart && vocalized[page.sheet_number] && (
                           <p className="text-[11px] text-muted text-right m-0">
                             {page.db_has_harakat
                               ? "Harakat dari database Perpus Islam"
@@ -1124,7 +1304,7 @@ export function TextReaderPage() {
                       )}
                     </div>
 
-                    {sheetNotice[page.sheet_number] && (
+                    {isLastPart && sheetNotice[page.sheet_number] && (
                       <div
                         role="status"
                         className={`rounded-lg border px-4 py-3 text-xs leading-relaxed flex flex-wrap items-center justify-between gap-2 ${
@@ -1145,7 +1325,7 @@ export function TextReaderPage() {
                   </div>
 
                   {/* Kaki kartu ringkas dengan nomor cetak di tengah + tombol aksi rapi */}
-                  <div className="pt-3 border-t border-gold/20 flex flex-col gap-3">
+                  <div className="pt-2.5 border-t border-gold/20 flex flex-col gap-2.5">
                     <div className="flex items-center justify-center gap-3 text-xs text-muted tabular-nums">
                       <span className="font-arabic-uthmanic text-sm text-gold" dir="rtl">
                         ـ {toArabicNumerals(page.page_number)} ـ
@@ -1153,16 +1333,17 @@ export function TextReaderPage() {
                       <span aria-hidden="true">·</span>
                       <span>
                         Jilid {page.volume_number} · Hlm {page.page_number} · Lembar {page.sheet_number}
+                        {partTotal > 1 ? ` (${partIndex + 1}/${partTotal})` : ""}
                       </span>
                     </div>
 
                     <div className="flex flex-wrap items-center justify-center sm:justify-between gap-2">
-                      <div className="flex flex-wrap items-center justify-center gap-2">
+                      <div className="flex flex-wrap items-center justify-center gap-1.5">
                         <button
                           type="button"
                           disabled={translatingSheet === page.sheet_number}
                           onClick={() => handleTranslate(page.sheet_number)}
-                          className="h-9 px-3.5 rounded-pill border border-border bg-surface text-xs font-semibold text-text hover:bg-surface-subtle disabled:opacity-60"
+                          className="h-8 px-3 rounded-pill border border-border bg-surface text-xs font-semibold text-text hover:bg-surface-subtle disabled:opacity-60"
                         >
                           {translatingSheet === page.sheet_number
                             ? "Menerjemahkan..."
@@ -1177,7 +1358,7 @@ export function TextReaderPage() {
                           type="button"
                           disabled={vocalizingSheet === page.sheet_number}
                           onClick={() => handleHarakat(page.sheet_number)}
-                          className="h-9 px-3.5 rounded-pill border border-border bg-surface text-xs font-semibold text-text hover:bg-surface-subtle disabled:opacity-60"
+                          className="h-8 px-3 rounded-pill border border-border bg-surface text-xs font-semibold text-text hover:bg-surface-subtle disabled:opacity-60"
                         >
                           {vocalizingSheet === page.sheet_number
                             ? "Memberi harakat..."
@@ -1189,12 +1370,12 @@ export function TextReaderPage() {
                         </button>
                       </div>
 
-                      <div className="flex flex-wrap items-center justify-center gap-2">
+                      <div className="flex flex-wrap items-center justify-center gap-1.5">
                         <button
                           type="button"
                           disabled={savingProgress}
                           onClick={() => handleSaveLastRead(page)}
-                          className={`h-9 px-3.5 rounded-pill border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
+                          className={`h-8 px-3 rounded-pill border text-xs font-semibold inline-flex items-center gap-1.5 ${
                             isSheetSaved
                               ? "bg-success-surface border-success text-success"
                               : "bg-surface border-border text-text hover:bg-surface-subtle"
@@ -1211,7 +1392,7 @@ export function TextReaderPage() {
                         <button
                           type="button"
                           onClick={() => copyIbaratWithCitation(page)}
-                          className="h-9 px-3.5 rounded-pill border border-border bg-surface text-xs font-semibold text-text inline-flex items-center gap-1.5 hover:bg-surface-subtle"
+                          className="h-8 px-3 rounded-pill border border-border bg-surface text-xs font-semibold text-text inline-flex items-center gap-1.5 hover:bg-surface-subtle"
                         >
                           {copiedSheet === page.sheet_number ? (
                             <Check className="w-3.5 h-3.5 text-success" aria-hidden="true" />
@@ -1234,34 +1415,63 @@ export function TextReaderPage() {
                   totalSheets={totalSheets}
                   volumeNumber={pairVolStart}
                   totalVolumes={totalVolCount}
-                  isPrimaryHeading={pair[0].sheet_number === firstCoverSheet}
+                  isPrimaryHeading={firstDp.page.sheet_number === firstCoverSheet}
                 />
               ) : null;
 
             if (!isSpread) {
               return (
-                <div key={`wrap-${pair[0].sheet_number}`} className="flex flex-col gap-6">
+                <div key={`wrap-${firstDp.page.sheet_number}-p${firstDp.partIndex}`} className="flex flex-col gap-6">
                   {coverBlock}
-                  {renderCard(pair[0])}
+                  {renderCard(firstDp)}
                 </div>
               );
             }
 
             return (
-              <div key={`spread-wrap-${pair[0].sheet_number}`} className="flex flex-col gap-6">
+              <div key={`spread-wrap-${firstDp.page.sheet_number}-p${firstDp.partIndex}`} className="flex flex-col gap-5">
                 {coverBlock}
                 <div
                   dir="rtl"
                   className="grid grid-cols-1 lg:grid-cols-2 lg:gap-0 gap-6 items-stretch"
                 >
-                  {renderCard(pair[0], pair.length > 1 ? "right" : undefined)}
+                  {renderCard(firstDp, pair.length > 1 ? "right" : undefined)}
                   {pair[1] && renderCard(pair[1], "left")}
+                </div>
+
+                {/* Navigasi Bentang 2 Halaman RTL (berikutnya di kiri, sebelumnya di kanan) */}
+                <div className="flex items-center justify-between gap-3 pt-1">
+                  <button
+                    type="button"
+                    disabled={
+                      activeSpreadIdx >= spreadGroups.length - 1 &&
+                      (sheets.length === 0 || sheets[sheets.length - 1].sheet_number >= totalSheets)
+                    }
+                    onClick={goNextSpread}
+                    className="h-10 px-4 rounded-pill bg-accent text-on-accent text-xs font-semibold disabled:opacity-40 hover:bg-accent-hover"
+                  >
+                    ← Halaman berikutnya
+                  </button>
+                  <span className="text-xs text-muted tabular-nums font-semibold">
+                    Bentang {activeSpreadIdx + 1} / {spreadGroups.length} · Lembar {firstDp.page.sheet_number}
+                    {pair[1] && pair[1].page.sheet_number !== firstDp.page.sheet_number
+                      ? `–${pair[1].page.sheet_number}`
+                      : ""}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={activeSpreadIdx <= 0 && (sheets.length === 0 || sheets[0].sheet_number <= 1)}
+                    onClick={goPrevSpread}
+                    className="h-10 px-4 rounded-pill bg-surface border border-border-input text-xs font-semibold text-text disabled:opacity-40 hover:bg-surface-subtle"
+                  >
+                    Halaman sebelumnya →
+                  </button>
                 </div>
               </div>
             );
           })}
 
-        {!loading && totalSheets > sheets.length && sheets.length > 0 && (
+        {!loading && !isSpread && totalSheets > sheets.length && sheets.length > 0 && (
           <div className="flex items-center justify-between gap-3 pt-2">
             <button
               type="button"
