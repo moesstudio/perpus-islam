@@ -165,33 +165,50 @@ function splitLongSegment(text: string, sentenceIdx: number, hasCommaAfter: bool
   return out;
 }
 
-function splitSheetIntoDisplayPages(page: BookPage, arabicText: string, maxChars: number): DisplayPage[] {
+function splitSheetIntoDisplayPages(page: BookPage, arabicText: string, targetChars: number): DisplayPage[] {
   const rawSentences = arabicText.split("،").filter((s) => s.trim().length > 0);
   if (rawSentences.length === 0) {
     return [{ page, partIndex: 0, partTotal: 1, segments: [] }];
   }
 
+  // Pecah hanya segmen raksasa (> 55% target) agar kalimat sangat panjang tanpa koma bisa terbagi seimbang
+  const segmentChunkLimit = Math.max(220, Math.round(targetChars * 0.55));
   const allSegments: DisplaySegment[] = [];
   rawSentences.forEach((seg, idx) => {
     const hasCommaAfter = idx < rawSentences.length - 1;
-    if (seg.length <= maxChars) {
+    if (seg.length <= segmentChunkLimit) {
       allSegments.push({ text: seg, sentenceIdx: idx, trailingComma: hasCommaAfter });
     } else {
-      allSegments.push(...splitLongSegment(seg, idx, hasCommaAfter, maxChars));
+      allSegments.push(...splitLongSegment(seg, idx, hasCommaAfter, segmentChunkLimit));
     }
   });
 
-  if (arabicText.length <= maxChars) {
+  const totalLen = allSegments.reduce(
+    (sum, seg) => sum + seg.text.length + (seg.trailingComma ? 1 : 0),
+    0
+  );
+
+  // Hindari memecah jika hanya sedikit melebihi 1 layar (mencegah halaman sisa tanggung)
+  if (totalLen <= Math.round(targetChars * 1.18)) {
     return [{ page, partIndex: 0, partTotal: 1, segments: allSegments }];
   }
+
+  const numParts = Math.max(2, Math.round(totalLen / targetChars));
+  const balancedTarget = Math.ceil(totalLen / numParts);
 
   const buckets: DisplaySegment[][] = [];
   let currBucket: DisplaySegment[] = [];
   let currLen = 0;
 
-  for (const seg of allSegments) {
+  for (let i = 0; i < allSegments.length; i++) {
+    const seg = allSegments[i];
     const segLen = seg.text.length + (seg.trailingComma ? 1 : 0);
-    if (currBucket.length > 0 && currLen + segLen > maxChars) {
+    const canSplitMore = buckets.length < numParts - 1;
+    if (
+      canSplitMore &&
+      currBucket.length > 0 &&
+      (currLen >= balancedTarget * 0.88 || currLen + segLen > balancedTarget * 1.15)
+    ) {
       buckets.push(currBucket);
       currBucket = [seg];
       currLen = segLen;
@@ -835,9 +852,9 @@ export function TextReaderPage() {
     return map;
   }, [chapterItems, sheets, volumeStartSheets]);
 
-  const baseCharsPerPage = isSpread ? 700 : isMobile ? 540 : 860;
+  const baseCharsPerPage = isSpread ? 920 : isMobile ? 760 : 1150;
   const maxCharsPerPage = Math.max(
-    320,
+    420,
     Math.round(baseCharsPerPage * (100 / Math.max(85, preferences.arabic_font_scale_pct)))
   );
 
@@ -1188,7 +1205,7 @@ export function TextReaderPage() {
                   ? "lg:rounded-l-none lg:min-h-[calc(100dvh-13.5rem)] lg:shadow-[inset_16px_0_24px_-18px_rgba(0,0,0,0.35)]"
                   : spreadSide === "left"
                   ? "lg:rounded-r-none lg:min-h-[calc(100dvh-13.5rem)] lg:border-r-0 lg:shadow-[inset_-16px_0_24px_-18px_rgba(0,0,0,0.35)]"
-                  : "min-h-[calc(100dvh-9.5rem)] sm:min-h-[calc(100dvh-11rem)]";
+                  : "";
 
               return (
                 <article
