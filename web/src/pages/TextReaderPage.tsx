@@ -10,6 +10,7 @@ import { api, ApiError, Book, BookHighlight, BookPage, StabiloColor } from "../l
 interface ChapterEntry {
   title: string;
   sheet: number;
+  end_sheet?: number;
   page: number;
 }
 
@@ -27,6 +28,9 @@ export function TextReaderPage() {
   const [currentSheet, setCurrentSheet] = useState(Number(searchParams.get("sheet")) || 1);
   const [translations, setTranslations] = useState<Record<number, string>>({});
   const [vocalized, setVocalized] = useState<Record<number, string>>({});
+  const [translatingSheet, setTranslatingSheet] = useState<number | null>(null);
+  const [vocalizingSheet, setVocalizingSheet] = useState<number | null>(null);
+  const [sheetNotice, setSheetNotice] = useState<Record<number, { kind: "info" | "warn"; text: string }>>({});
   const [aiGateNotice, setAiGateNotice] = useState<string | null>(null);
   const [highlights, setHighlights] = useState<BookHighlight[]>([]);
   const [copiedSheet, setCopiedSheet] = useState<number | null>(null);
@@ -113,7 +117,7 @@ export function TextReaderPage() {
 
   const handleTranslate = async (sheetNum: number) => {
     if (!slug) return;
-    if (user && user.tier !== "pro") {
+    if (user && user.tier !== "pro" && user.role !== "super_admin") {
       setAiGateNotice("Terjemah & Harakat AI tersedia pada Paket Pro AI. Membaca kitab, daftar isi, Stabilo, dan salin rujukan tetap 100% gratis.");
       return;
     }
@@ -126,17 +130,26 @@ export function TextReaderPage() {
       });
       return;
     }
+    setTranslatingSheet(sheetNum);
+    setSheetNotice((prev) => {
+      const copy = { ...prev };
+      delete copy[sheetNum];
+      return copy;
+    });
     try {
       const res = await api.translateSheet(slug, sheetNum);
       setTranslations((prev) => ({ ...prev, [sheetNum]: res.translation_id }));
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Gagal menerjemahkan lembar.");
+      const msg = e instanceof Error ? e.message : "Gagal menerjemahkan lembar.";
+      setSheetNotice((prev) => ({ ...prev, [sheetNum]: { kind: "warn", text: msg } }));
+    } finally {
+      setTranslatingSheet(null);
     }
   };
 
   const handleHarakat = async (sheetNum: number) => {
     if (!slug) return;
-    if (user && user.tier !== "pro") {
+    if (user && user.tier !== "pro" && user.role !== "super_admin") {
       setAiGateNotice("Terjemah & Harakat AI tersedia pada Paket Pro AI. Membaca kitab, daftar isi, Stabilo, dan salin rujukan tetap 100% gratis.");
       return;
     }
@@ -149,11 +162,23 @@ export function TextReaderPage() {
       });
       return;
     }
+    setVocalizingSheet(sheetNum);
+    setSheetNotice((prev) => {
+      const copy = { ...prev };
+      delete copy[sheetNum];
+      return copy;
+    });
     try {
       const res = await api.harakatSheet(slug, sheetNum);
       setVocalized((prev) => ({ ...prev, [sheetNum]: res.content_with_harakat }));
+      if (res.note) {
+        setSheetNotice((prev) => ({ ...prev, [sheetNum]: { kind: "info", text: res.note! } }));
+      }
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Gagal memberi harakat.");
+      const msg = e instanceof Error ? e.message : "Gagal memberi harakat.";
+      setSheetNotice((prev) => ({ ...prev, [sheetNum]: { kind: "warn", text: msg } }));
+    } finally {
+      setVocalizingSheet(null);
     }
   };
 
@@ -212,7 +237,7 @@ export function TextReaderPage() {
 
   const handleMapChapters = async () => {
     if (!slug) return;
-    if (user && user.tier !== "pro") {
+    if (user && user.tier !== "pro" && user.role !== "super_admin") {
       setMapNotice({
         kind: "pro",
         text: "Pemetaan pasal AI tersedia untuk akun Pro.",
@@ -377,21 +402,50 @@ export function TextReaderPage() {
                   </div>
                 )}
 
+                {sheetNotice[page.sheet_number] && (
+                  <div
+                    role="status"
+                    className={`rounded-lg border px-4 py-3 text-xs leading-relaxed flex flex-wrap items-center justify-between gap-2 ${
+                      sheetNotice[page.sheet_number].kind === "warn"
+                        ? "border-border bg-gold-surface text-text"
+                        : "border-border bg-surface text-muted"
+                    }`}
+                  >
+                    <span>{sheetNotice[page.sheet_number].text}</span>
+                    {sheetNotice[page.sheet_number].text.includes("/admin") &&
+                      user?.role === "super_admin" && (
+                        <Link to="/admin" className="font-bold text-accent whitespace-nowrap hover:underline">
+                          Buka Pengaturan AI (/admin)
+                        </Link>
+                      )}
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-border">
                   <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
+                      disabled={translatingSheet === page.sheet_number}
                       onClick={() => handleTranslate(page.sheet_number)}
-                      className="h-9 px-3.5 rounded-pill border border-border bg-surface text-xs font-semibold text-text hover:bg-surface-subtle"
+                      className="h-9 px-3.5 rounded-pill border border-border bg-surface text-xs font-semibold text-text hover:bg-surface-subtle disabled:opacity-60"
                     >
-                      {translations[page.sheet_number] ? "Sembunyikan terjemah" : "Terjemahkan"}
+                      {translatingSheet === page.sheet_number
+                        ? "Menerjemahkan..."
+                        : translations[page.sheet_number]
+                        ? "Sembunyikan terjemah"
+                        : "Terjemahkan"}
                     </button>
                     <button
                       type="button"
+                      disabled={vocalizingSheet === page.sheet_number}
                       onClick={() => handleHarakat(page.sheet_number)}
-                      className="h-9 px-3.5 rounded-pill border border-border bg-surface text-xs font-semibold text-text hover:bg-surface-subtle"
+                      className="h-9 px-3.5 rounded-pill border border-border bg-surface text-xs font-semibold text-text hover:bg-surface-subtle disabled:opacity-60"
                     >
-                      {vocalized[page.sheet_number] ? "Teks asli" : "Beri harakat"}
+                      {vocalizingSheet === page.sheet_number
+                        ? "Memberi harakat..."
+                        : vocalized[page.sheet_number]
+                        ? "Teks asli"
+                        : "Beri harakat"}
                     </button>
                     <button
                       type="button"
@@ -416,7 +470,7 @@ export function TextReaderPage() {
             <button
               type="button"
               disabled={sheets[0].sheet_number <= 1}
-              onClick={() => scrollToSheet(Math.max(1, sheets[0].sheet_number - 10))}
+              onClick={() => scrollToSheet(Math.max(1, sheets[0].sheet_number - sheets.length))}
               className="h-10 px-4 rounded-pill bg-surface border border-border-input text-xs font-semibold text-text disabled:opacity-40 hover:bg-surface-subtle"
             >
               ← Lembar sebelumnya
@@ -511,7 +565,10 @@ export function TextReaderPage() {
                 </p>
               ) : (
                 filteredChapters.map((ch) => {
-                  const active = ch.sheet === currentSheet;
+                  const endSheet = ch.end_sheet && ch.end_sheet > ch.sheet ? ch.end_sheet : ch.sheet;
+                  const active = currentSheet >= ch.sheet && currentSheet <= endSheet;
+                  const hasArabic = /[\u0600-\u06FF]/.test(ch.title);
+                  const sheetRange = endSheet > ch.sheet ? `${ch.sheet}–${endSheet}` : `${ch.sheet}`;
                   return (
                     <button
                       key={`${ch.sheet}-${ch.title}`}
@@ -527,14 +584,16 @@ export function TextReaderPage() {
                       }`}
                     >
                       <span
-                        lang="ar"
-                        dir="rtl"
-                        className="font-arabic-naskh text-base font-semibold text-right flex-1 leading-snug"
+                        lang={hasArabic ? "ar" : "id"}
+                        dir={hasArabic ? "rtl" : "ltr"}
+                        className={`${
+                          hasArabic ? "font-arabic-naskh text-base text-right" : "text-sm text-left"
+                        } font-semibold flex-1 leading-snug`}
                       >
                         {ch.title}
                       </span>
                       <span className="text-xs font-semibold text-muted tabular-nums shrink-0">
-                        Lembar {ch.sheet} · Hlm {ch.page}
+                        Lembar {sheetRange}
                       </span>
                     </button>
                   );

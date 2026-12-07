@@ -954,6 +954,220 @@ pub struct SheetsQuery {
     pub sheet: Option<i32>,
 }
 
+const SURAH_NAMES: [&str; 114] = [
+    "سورة الفاتحة (Al-Fatihah)",
+    "سورة البقرة (Al-Baqarah)",
+    "سورة آل عمران (Ali 'Imran)",
+    "سورة النساء (An-Nisa')",
+    "سورة المائدة (Al-Ma'idah)",
+    "سورة الأنعام (Al-An'am)",
+    "سورة الأعراف (Al-A'raf)",
+    "سورة الأنفال (Al-Anfal)",
+    "سورة التوبة (At-Taubah)",
+    "سورة يونس (Yunus)",
+    "سورة هود (Hud)",
+    "سورة يوسف (Yusuf)",
+    "سورة الرعد (Ar-Ra'd)",
+    "سورة إبراهيم (Ibrahim)",
+    "سورة الحجر (Al-Hijr)",
+    "سورة النحل (An-Nahl)",
+    "سورة الإسراء (Al-Isra')",
+    "سورة الكهف (Al-Kahf)",
+    "سورة مريم (Maryam)",
+    "سورة طه (Thaha)",
+    "سورة الأنبياء (Al-Anbiya')",
+    "سورة الحج (Al-Hajj)",
+    "سورة المؤمنون (Al-Mu'minun)",
+    "سورة النور (An-Nur)",
+    "سورة الفرقان (Al-Furqan)",
+    "سورة الشعراء (Asy-Syu'ara')",
+    "سورة النمل (An-Naml)",
+    "سورة القصص (Al-Qashash)",
+    "سورة العنكبوت (Al-'Ankabut)",
+    "سورة الروم (Ar-Rum)",
+    "سورة لقمان (Luqman)",
+    "سورة السجدة (As-Sajdah)",
+    "سورة الأحزاب (Al-Ahzab)",
+    "سورة سبأ (Saba')",
+    "سورة فاطر (Fathir)",
+    "سورة يس (Yasin)",
+    "سورة الصافات (Ash-Shaffat)",
+    "سورة ص (Shad)",
+    "سورة الزمر (Az-Zumar)",
+    "سورة غافر (Ghafir)",
+    "سورة فصلت (Fushshilat)",
+    "سورة الشورى (Asy-Syura)",
+    "سورة الزخرف (Az-Zukhruf)",
+    "سورة الدخان (Ad-Dukhan)",
+    "سورة الجاثية (Al-Jatsiyah)",
+    "سورة الأحقاف (Al-Ahqaf)",
+    "سورة محمد (Muhammad)",
+    "سورة الفتح (Al-Fath)",
+    "سورة الحجرات (Al-Hujurat)",
+    "سورة ق (Qaf)",
+    "سورة الذاريات (Adz-Dzariyat)",
+    "سورة الطور (Ath-Thur)",
+    "سورة النجم (An-Najm)",
+    "سورة القمر (Al-Qamar)",
+    "سورة الرحمن (Ar-Rahman)",
+    "سورة الواقعة (Al-Waqi'ah)",
+    "سورة الحديد (Al-Hadid)",
+    "سورة المجادلة (Al-Mujadalah)",
+    "سورة الحشر (Al-Hasyr)",
+    "سورة الممتحنة (Al-Mumtahanah)",
+    "سورة الصف (Ash-Shaff)",
+    "سورة الجمعة (Al-Jumu'ah)",
+    "سورة المنافقون (Al-Munafiqun)",
+    "سورة التغابن (At-Taghabun)",
+    "سورة الطلاق (Ath-Thalaq)",
+    "سورة التحريم (At-Tahrim)",
+    "سورة الملك (Al-Mulk)",
+    "سورة القلم (Al-Qalam)",
+    "سورة الحاقة (Al-Haqqah)",
+    "سورة المعارج (Al-Ma'arij)",
+    "سورة نوح (Nuh)",
+    "سورة الجن (Al-Jinn)",
+    "سورة المزمل (Al-Muzzammil)",
+    "سورة المدثر (Al-Muddatstsir)",
+    "سورة القيامة (Al-Qiyamah)",
+    "سورة الإنسان (Al-Insan)",
+    "سورة المرسلات (Al-Mursalat)",
+    "سورة النبأ (An-Naba')",
+    "سورة النازعات (An-Nazi'at)",
+    "سورة عبس ('Abasa)",
+    "سورة التكوير (At-Takwir)",
+    "سورة الانفطار (Al-Infithar)",
+    "سورة المطففين (Al-Muthaffifin)",
+    "سورة الانشقاق (Al-Insyiqaq)",
+    "سورة البروج (Al-Buruj)",
+    "سورة الطارق (Ath-Thariq)",
+    "سورة الأعلى (Al-A'la)",
+    "سورة الغاشية (Al-Ghasyiyah)",
+    "سورة الفجر (Al-Fajr)",
+    "سورة البلد (Al-Balad)",
+    "سورة الشمس (Asy-Syams)",
+    "سورة الليل (Al-Lail)",
+    "سورة الضحى (Adh-Dhuha)",
+    "سورة الشرح (Al-Insyirah)",
+    "سورة التين (At-Tin)",
+    "سورة العلق (Al-'Alaq)",
+    "سورة القدر (Al-Qadr)",
+    "سورة البينة (Al-Bayyinah)",
+    "سورة الزلزلة (Az-Zalzalah)",
+    "سورة العاديات (Al-'Adiyat)",
+    "سورة القارعة (Al-Qari'ah)",
+    "سورة التكاثر (At-Takatsur)",
+    "سورة العصر (Al-'Ashr)",
+    "سورة الهمزة (Al-Humazah)",
+    "سورة الفيل (Al-Fil)",
+    "سورة قريش (Quraisy)",
+    "سورة الماعون (Al-Ma'un)",
+    "سورة الكوثر (Al-Kautsar)",
+    "سورة الكافرون (Al-Kafirun)",
+    "سورة النصر (An-Nashr)",
+    "سورة المسد (Al-Lahab)",
+    "سورة الإخلاص (Al-Ikhlas)",
+    "سورة الفلق (Al-Falaq)",
+    "سورة الناس (An-Nas)",
+];
+
+fn clean_chapter_title(raw: &str) -> String {
+    let mut s = raw
+        .replace("###", " ")
+        .replace('|', " ")
+        .replace("~~", " ")
+        .replace("#~#", " ")
+        .replace("%~%", " ");
+
+    // Hapus token markup OpenITI seperti PageV01P005 atau ms0123 jika tersisa
+    let tokens: Vec<&str> = s
+        .split_whitespace()
+        .filter(|tok| {
+            let t = *tok;
+            !(t.starts_with("PageV") && t.contains('P'))
+                && !(t.starts_with("ms") && t.len() > 2 && t[2..].chars().all(|c| c.is_ascii_digit()))
+                && !t.starts_with('@')
+        })
+        .collect();
+    s = tokens.join(" ");
+
+    // Petakan "تفسير سورة <N>" atau "Surat <N>" ke nama surah lengkap
+    if let Some(rest) = s.strip_prefix("تفسير سورة ") {
+        let num_str: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(num) = num_str.parse::<usize>() {
+            if (1..=114).contains(&num) {
+                let tail = rest[num_str.len()..].trim();
+                let surah = SURAH_NAMES[num - 1];
+                return if tail.is_empty() {
+                    format!("تفسير {surah}")
+                } else {
+                    format!("تفسير {surah} {tail}")
+                };
+            }
+        }
+    } else if let Some(rest) = s.strip_prefix("Surat ") {
+        let num_str: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(num) = num_str.parse::<usize>() {
+            if (1..=114).contains(&num) {
+                let tail = rest[num_str.len()..].trim();
+                let surah = SURAH_NAMES[num - 1];
+                return if tail.is_empty() {
+                    format!("Surat {num} · {surah}")
+                } else {
+                    format!("Surat {num} · {surah} {tail}")
+                };
+            }
+        }
+    }
+
+    if s.is_empty() {
+        raw.trim().to_string()
+    } else {
+        s
+    }
+}
+
+fn clean_and_dedupe_chapters(raw: Vec<(String, i32, i32)>) -> Vec<serde_json::Value> {
+    struct Entry {
+        title: String,
+        start_sheet: i32,
+        end_sheet: i32,
+        page: i32,
+    }
+    let mut merged: Vec<Entry> = Vec::new();
+    for (title_raw, sheet, page) in raw {
+        let title = clean_chapter_title(&title_raw);
+        let title = if title.is_empty() {
+            format!("Lembar {sheet}")
+        } else {
+            title
+        };
+        if let Some(last) = merged.last_mut() {
+            if last.title == title {
+                last.end_sheet = last.end_sheet.max(sheet);
+                continue;
+            }
+        }
+        merged.push(Entry {
+            title,
+            start_sheet: sheet,
+            end_sheet: sheet,
+            page,
+        });
+    }
+    merged
+        .into_iter()
+        .map(|e| {
+            serde_json::json!({
+                "title": e.title,
+                "sheet": e.start_sheet,
+                "end_sheet": e.end_sheet,
+                "page": e.page,
+            })
+        })
+        .collect()
+}
+
 pub async fn get_book_sheets(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -984,17 +1198,19 @@ pub async fn get_book_sheets(
             .unwrap_or(1)
     };
 
-    let (sheets, total_sheets, current_sheet, chapters) = if crate::r2::is_r2_book(&book) {
+    let (mut sheets, total_sheets, current_sheet, chapters) = if crate::r2::is_r2_book(&book) {
         if let Some(base) = &state.config.r2_public_base_url {
             let req_sheet = query.sheet.unwrap_or(last_sheet).max(1);
             let (sheets, total, r2_chapters) =
                 crate::r2::fetch_r2_pages_window(base, &book.slug, req_sheet)
                     .await
                     .map_err(|e| bad_req(format!("Gagal memuat lembaran kitab dari R2: {e}")))?;
-            let chapters: Vec<serde_json::Value> = r2_chapters
-                .into_iter()
-                .map(|c| serde_json::json!({ "title": c.title, "sheet": c.sheet, "page": c.page }))
-                .collect();
+            let chapters = clean_and_dedupe_chapters(
+                r2_chapters
+                    .into_iter()
+                    .map(|c| (c.title, c.sheet, c.page))
+                    .collect(),
+            );
             let current = req_sheet.clamp(1, total.max(1));
             (sheets, total.max(1), current, chapters)
         } else {
@@ -1008,10 +1224,7 @@ pub async fn get_book_sheets(
         let chapters_raw = crate::db::fetch_book_chapters(pool, &book.id)
             .await
             .unwrap_or_default();
-        let chapters: Vec<serde_json::Value> = chapters_raw
-            .into_iter()
-            .map(|(title, sheet, page)| serde_json::json!({ "title": title, "sheet": sheet, "page": page }))
-            .collect();
+        let chapters = clean_and_dedupe_chapters(chapters_raw);
         let current = req_sheet.clamp(1, total.max(1));
         (sheets, total.max(1), current, chapters)
     } else {
@@ -1025,16 +1238,12 @@ pub async fn get_book_sheets(
         all_sheets.sort_by_key(|p| p.sheet_number);
         let total = all_sheets.len() as i32;
         let current = query.sheet.unwrap_or(last_sheet).clamp(1, total.max(1));
-        let chapters: Vec<serde_json::Value> = all_sheets
-            .iter()
-            .map(|p| {
-                serde_json::json!({
-                    "title": p.chapter_title,
-                    "sheet": p.sheet_number,
-                    "page": p.page_number,
-                })
-            })
-            .collect();
+        let chapters = clean_and_dedupe_chapters(
+            all_sheets
+                .iter()
+                .map(|p| (p.chapter_title.clone(), p.sheet_number, p.page_number))
+                .collect(),
+        );
         let windowed = if all_sheets.len() > 25 {
             let half = 10usize;
             let pos = all_sheets
@@ -1049,6 +1258,13 @@ pub async fn get_book_sheets(
         };
         (windowed, total.max(1), current, chapters)
     };
+
+    for p in &mut sheets {
+        let cleaned = clean_chapter_title(&p.chapter_title);
+        if !cleaned.is_empty() {
+            p.chapter_title = cleaned;
+        }
+    }
 
     Ok(Json(serde_json::json!({
         "book": book,
@@ -1119,7 +1335,15 @@ pub async fn translate_sheet(
     .await
     {
         Ok(Some(text)) => (text, "llm"),
-        _ => (page.translation_id_cached.clone(), "cache"),
+        _ => {
+            if page.translation_id_cached.trim().is_empty() {
+                return Err(ApiErr(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Terjemahan AI belum aktif karena API Key Gemini/OpenAI belum diisi. Super Admin dapat menambahkannya di /admin → Pengaturan Integrasi.".into(),
+                ));
+            }
+            (page.translation_id_cached.clone(), "cache")
+        }
     };
 
     let mut store = state.store.write().await;
@@ -1197,14 +1421,25 @@ pub async fn vocalize_sheet_harakat(
     let (content_with_harakat, source) =
         match vocalize_arabic_page(&cfg, &page.content_arabic_raw).await {
             Ok(Some(text)) => (text, "llm"),
-            _ => (
-                if page.content_with_harakat_cached.trim().is_empty() {
-                    page.content_arabic_raw.clone()
+            _ => {
+                if !page.content_with_harakat_cached.trim().is_empty() {
+                    (page.content_with_harakat_cached.clone(), "cache")
+                } else if page.has_harakat {
+                    let remaining = (limit - user.translate_quota_used).max(0);
+                    return Ok(Json(serde_json::json!({
+                        "sheet": sheet,
+                        "content_with_harakat": page.content_arabic_raw,
+                        "source": "already_vocalized",
+                        "note": "Teks lembar ini sudah dilengkapi harakat asli.",
+                        "quota_remaining": remaining,
+                    })));
                 } else {
-                    page.content_with_harakat_cached.clone()
-                },
-                "cache",
-            ),
+                    return Err(ApiErr(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Pemberian harakat AI untuk kitab gundul memerlukan API Key Gemini/OpenAI. Super Admin dapat mengaktifkannya di /admin → Pengaturan Integrasi.".into(),
+                    ));
+                }
+            }
         };
 
     let mut store = state.store.write().await;
@@ -1250,35 +1485,32 @@ pub async fn map_book_chapters(
             crate::r2::fetch_r2_meta(base, &slug)
                 .await
                 .map(|m| {
-                    m.chapters
-                        .into_iter()
-                        .map(|c| serde_json::json!({ "title": c.title, "sheet": c.sheet, "page": c.page }))
-                        .collect()
+                    clean_and_dedupe_chapters(
+                        m.chapters
+                            .into_iter()
+                            .map(|c| (c.title, c.sheet, c.page))
+                            .collect(),
+                    )
                 })
                 .unwrap_or_default()
         } else {
             Vec::new()
         }
     } else if let Some(pool) = &state.db_pool {
-        crate::db::fetch_book_chapters(pool, &book_id)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(title, sheet, page)| serde_json::json!({ "title": title, "sheet": sheet, "page": page }))
-            .collect()
+        clean_and_dedupe_chapters(
+            crate::db::fetch_book_chapters(pool, &book_id)
+                .await
+                .unwrap_or_default(),
+        )
     } else {
         let cat = state.catalog.read().await;
-        cat.pages
-            .iter()
-            .filter(|p| p.book_id == book_id)
-            .map(|p| {
-                serde_json::json!({
-                    "title": p.chapter_title,
-                    "sheet": p.sheet_number,
-                    "page": p.page_number,
-                })
-            })
-            .collect()
+        clean_and_dedupe_chapters(
+            cat.pages
+                .iter()
+                .filter(|p| p.book_id == book_id)
+                .map(|p| (p.chapter_title.clone(), p.sheet_number, p.page_number))
+                .collect(),
+        )
     };
     Ok(Json(serde_json::json!({ "chapters": chapters })))
 }
