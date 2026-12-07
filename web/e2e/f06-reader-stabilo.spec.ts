@@ -70,7 +70,15 @@ test.describe("F06 Book Reader, Stabilo 5-Color, Makna Mode & Collections", () =
     const settingsDialog = page.getByRole("dialog", { name: "Pengaturan baca" });
     await expect(settingsDialog).toBeVisible();
     await settingsDialog.getByRole("button", { name: "Perbesar huruf" }).click();
+    await settingsDialog.getByRole("button", { name: "2 Halaman (Kitab)" }).click();
     await settingsDialog.getByRole("button", { name: "Selesai" }).click();
+
+    await expect(page.locator("#sheet-1 p").first()).toHaveCSS("text-align", "justify");
+    await expect(page.locator("#sheet-1")).toBeVisible();
+    await expect(page.locator("#sheet-2")).toBeVisible();
+    await expectZeroAxeViolations(page);
+
+    await page.getByRole("button", { name: "Mode dua halaman kitab" }).click();
 
     await page.getByRole("button", { name: "Cari ibarat dalam kitab" }).click();
     await expect(page.getByPlaceholder(/Ketik ibarat/)).toBeVisible();

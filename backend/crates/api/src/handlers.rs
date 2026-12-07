@@ -1194,7 +1194,62 @@ fn sanitize_book_html(raw: &str) -> String {
     while clean_lines.last().map(|l| l.is_empty()).unwrap_or(false) {
         clean_lines.pop();
     }
-    clean_lines.join("\n")
+
+    // Gabungkan baris terpotong tengah kalimat dari teks Maktabah Syamilah agar rata kanan-kiri rapi
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut buf = String::new();
+
+    for line in &clean_lines {
+        if line.is_empty() {
+            if !buf.is_empty() {
+                paragraphs.push(std::mem::take(&mut buf));
+            }
+            continue;
+        }
+        let is_heading_or_meta = line.starts_with('[')
+            || line.starts_with("المؤلف:")
+            || line.starts_with("الناشر:")
+            || line.starts_with("الطبعة:")
+            || line.starts_with("باب ")
+            || line.starts_with("فصل ")
+            || line.starts_with("كتاب ")
+            || line.starts_with("مسألة ")
+            || line.starts_with("تنبيه")
+            || line.starts_with("فرع ")
+            || line.starts_with("تتمة")
+            || line.starts_with("خاتمة");
+
+        if is_heading_or_meta && !buf.is_empty() {
+            paragraphs.push(std::mem::take(&mut buf));
+        }
+
+        if buf.is_empty() {
+            buf.push_str(line);
+        } else {
+            buf.push(' ');
+            buf.push_str(line);
+        }
+
+        let ends_paragraph = line.ends_with('.')
+            || line.ends_with(':')
+            || line.ends_with('؟')
+            || line.ends_with('!')
+            || line.ends_with(']')
+            || line.ends_with("اه")
+            || line.ends_with("اهـ")
+            || line.starts_with("المؤلف:")
+            || line.starts_with("الناشر:")
+            || line.starts_with("الطبعة:");
+
+        if ends_paragraph {
+            paragraphs.push(std::mem::take(&mut buf));
+        }
+    }
+    if !buf.is_empty() {
+        paragraphs.push(buf);
+    }
+
+    paragraphs.join("\n")
 }
 
 fn clean_chapter_title(raw: &str) -> String {
@@ -1498,6 +1553,16 @@ pub async fn get_book_sheets(
         (windowed, total.max(1), current, volumes, chapters)
     };
 
+    let db_enrichments = if let Some(pool) = &state.db_pool {
+        let nums: Vec<i32> = sheets.iter().map(|s| s.sheet_number).collect();
+        crate::db::fetch_sheet_enrichments_pg(pool, &book.id, &nums)
+            .await
+            .unwrap_or_default()
+    } else {
+        std::collections::HashMap::new()
+    };
+
+    let mut sheet_values: Vec<serde_json::Value> = Vec::with_capacity(sheets.len());
     for p in &mut sheets {
         let cleaned = clean_chapter_title(&p.chapter_title);
         p.chapter_title = if cleaned.is_empty() {
@@ -1509,6 +1574,26 @@ pub async fn get_book_sheets(
         if !p.content_with_harakat_cached.is_empty() {
             p.content_with_harakat_cached = sanitize_book_html(&p.content_with_harakat_cached);
         }
+
+        let mut db_has_harakat = false;
+        let mut db_has_translation = false;
+        if let Some((h, t)) = db_enrichments.get(&p.sheet_number) {
+            if !h.trim().is_empty() {
+                p.content_with_harakat_cached = sanitize_book_html(h);
+                db_has_harakat = true;
+            }
+            if !t.trim().is_empty() {
+                p.translation_id_cached = t.clone();
+                db_has_translation = true;
+            }
+        }
+
+        let mut val = serde_json::to_value(&*p).unwrap_or_else(|_| serde_json::json!({}));
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("db_has_harakat".into(), serde_json::Value::Bool(db_has_harakat));
+            obj.insert("db_has_translation".into(), serde_json::Value::Bool(db_has_translation));
+        }
+        sheet_values.push(val);
     }
 
     Ok(Json(serde_json::json!({
@@ -1517,7 +1602,7 @@ pub async fn get_book_sheets(
         "current_sheet": current_sheet,
         "saved_sheet": last_sheet,
         "is_bookmarked": is_bookmarked,
-        "sheets": sheets,
+        "sheets": sheet_values,
         "volumes": volumes,
         "chapters": chapters,
     })))
@@ -1562,6 +1647,21 @@ pub async fn translate_sheet(
             .ok_or_else(|| not_found("Lembar tidak ditemukan."))?
     };
 
+    if let Some(pool) = &state.db_pool {
+        if let Ok(Some((_, db_trans))) =
+            crate::db::fetch_single_enrichment_pg(pool, &book.id, sheet).await
+        {
+            if !db_trans.trim().is_empty() {
+                return Ok(Json(serde_json::json!({
+                    "sheet": sheet,
+                    "translation_id": db_trans,
+                    "source": "database",
+                    "quota_remaining": 5000,
+                })));
+            }
+        }
+    }
+
     let is_super_admin = user.role == "super_admin";
     if user.tier != "pro" && !is_super_admin {
         return Err(forbidden(
@@ -1583,7 +1683,20 @@ pub async fn translate_sheet(
     )
     .await
     {
-        Ok(Some(text)) => (text, "llm"),
+        Ok(Some(text)) => {
+            if let Some(pool) = &state.db_pool {
+                let _ = crate::db::upsert_sheet_enrichment_pg(
+                    pool,
+                    &book.id,
+                    sheet,
+                    None,
+                    Some(&text),
+                    "llm_cache",
+                )
+                .await;
+            }
+            (text, "llm")
+        }
         _ => {
             if page.translation_id_cached.trim().is_empty() {
                 return Err(ApiErr(
@@ -1654,6 +1767,22 @@ pub async fn vocalize_sheet_harakat(
             .ok_or_else(|| not_found("Lembar tidak ditemukan."))?
     };
 
+    if let Some(pool) = &state.db_pool {
+        if let Ok(Some((db_harakat, _))) =
+            crate::db::fetch_single_enrichment_pg(pool, &book_id, sheet).await
+        {
+            if !db_harakat.trim().is_empty() {
+                return Ok(Json(serde_json::json!({
+                    "sheet": sheet,
+                    "content_with_harakat": sanitize_book_html(&db_harakat),
+                    "source": "database",
+                    "note": "Harakat tersimpan langsung di database Perpus Islam.",
+                    "quota_remaining": 5000,
+                })));
+            }
+        }
+    }
+
     let is_super_admin = user.role == "super_admin";
     if user.tier != "pro" && !is_super_admin {
         return Err(forbidden(
@@ -1675,7 +1804,20 @@ pub async fn vocalize_sheet_harakat(
     let cfg = state.effective_config().await;
     let (content_with_harakat, source) =
         match vocalize_arabic_page(&cfg, &clean_raw).await {
-            Ok(Some(text)) => (text, "llm"),
+            Ok(Some(text)) => {
+                if let Some(pool) = &state.db_pool {
+                    let _ = crate::db::upsert_sheet_enrichment_pg(
+                        pool,
+                        &book_id,
+                        sheet,
+                        Some(&text),
+                        None,
+                        "llm_cache",
+                    )
+                    .await;
+                }
+                (text, "llm")
+            }
             _ => {
                 if !clean_cached_harakat.trim().is_empty() {
                     (clean_cached_harakat, "cache")
@@ -3183,14 +3325,13 @@ mod tests {
 
     #[test]
     fn sanitize_book_html_strips_shamela_tags_and_dots() {
-        let raw = "<div dir=\"rtl\" id=\"book-container\">\n<span class=\"matn\">بسم الله الرحمن الرحيم\n</span><span class=\"matn-hr\">\u{00a0}</span>وها أنا أشرع\n<span class=\"matn\">. . . . . . .\n. . . .\n</span><span class=\"matn-hr\">\u{00a0}</span>فيه &amp; أكثر.";
+        let raw = "<div dir=\"rtl\" id=\"book-container\">\n<span class=\"matn\">بسم الله الرحمن الرحيم\n</span><span class=\"matn-hr\">\u{00a0}</span>وها أنا أشرع\n<span class=\"matn\">. . . . . . .\n. . . .\n</span><span class=\"matn-hr\">\u{00a0}</span>إلا بارك\nفيه &amp; أكثر.";
         let cleaned = sanitize_book_html(raw);
         assert!(!cleaned.contains('<'));
         assert!(!cleaned.contains('>'));
         assert!(!cleaned.contains("book-container"));
         assert!(!cleaned.contains(". . . ."));
         assert!(cleaned.contains("بسم الله الرحمن الرحيم"));
-        assert!(cleaned.contains("وها أنا أشرع"));
-        assert!(cleaned.contains("فيه & أكثر."));
+        assert!(cleaned.contains("إلا بارك فيه & أكثر."));
     }
 }

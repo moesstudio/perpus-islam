@@ -4,6 +4,7 @@ import {
   Bookmark,
   BookmarkCheck,
   BookOpen,
+  BookOpenCheck,
   Check,
   ChevronDown,
   ChevronUp,
@@ -60,7 +61,7 @@ function normalizeArabicForSearch(input: string): string {
 }
 
 function sanitizeArabicText(raw: string): string {
-  return raw
+  const cleanLines = raw
     .replace(/<span[^>]*class=["']?matn-hr["']?[^>]*>[\s\S]*?<\/span>/gi, "\n\n")
     .replace(/<hr\s*\/?>/gi, "\n\n")
     .replace(/<br\s*\/?>|<\/p>|<\/div>|<div[^>]*>/gi, "\n")
@@ -73,10 +74,61 @@ function sanitizeArabicText(raw: string): string {
     .replace(/&#39;|&apos;/gi, "'")
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .filter((line) => !/^[.\s·•\-_=]+$/.test(line))
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+    .filter((line) => line === "" || !/^[.\s·•\-_=]+$/.test(line));
+
+  const paragraphs: string[] = [];
+  let buf = "";
+
+  for (const line of cleanLines) {
+    if (!line) {
+      if (buf) {
+        paragraphs.push(buf);
+        buf = "";
+      }
+      continue;
+    }
+
+    const isHeadingOrMeta =
+      line.startsWith("[") ||
+      line.startsWith("المؤلف:") ||
+      line.startsWith("الناشر:") ||
+      line.startsWith("الطبعة:") ||
+      line.startsWith("باب ") ||
+      line.startsWith("فصل ") ||
+      line.startsWith("كتاب ") ||
+      line.startsWith("مسألة ") ||
+      line.startsWith("تنبيه") ||
+      line.startsWith("فرع ") ||
+      line.startsWith("تتمة") ||
+      line.startsWith("خاتمة");
+
+    if (isHeadingOrMeta && buf) {
+      paragraphs.push(buf);
+      buf = "";
+    }
+
+    buf = buf ? `${buf} ${line}` : line;
+
+    const endsParagraph =
+      line.endsWith(".") ||
+      line.endsWith(":") ||
+      line.endsWith("؟") ||
+      line.endsWith("!") ||
+      line.endsWith("]") ||
+      line.endsWith("اه") ||
+      line.endsWith("اهـ") ||
+      line.startsWith("المؤلف:") ||
+      line.startsWith("الناشر:") ||
+      line.startsWith("الطبعة:");
+
+    if (endsParagraph) {
+      paragraphs.push(buf);
+      buf = "";
+    }
+  }
+  if (buf) paragraphs.push(buf);
+
+  return paragraphs.join("\n").trim();
 }
 
 export function TextReaderPage() {
@@ -99,6 +151,7 @@ export function TextReaderPage() {
   const [resumedBanner, setResumedBanner] = useState<number | null>(null);
 
   const [translations, setTranslations] = useState<Record<number, string>>({});
+  const [translationSources, setTranslationSources] = useState<Record<number, string>>({});
   const [vocalized, setVocalized] = useState<Record<number, string>>({});
   const [translatingSheet, setTranslatingSheet] = useState<number | null>(null);
   const [vocalizingSheet, setVocalizingSheet] = useState<number | null>(null);
@@ -111,6 +164,13 @@ export function TextReaderPage() {
   const [tocOpen, setTocOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [splitTranslation, setSplitTranslation] = useState(false);
+  const [spreadMode, setSpreadMode] = useState<"single" | "spread">(() => {
+    try {
+      return localStorage.getItem("perpus_reader_spread") === "spread" ? "spread" : "single";
+    } catch {
+      return "single";
+    }
+  });
   const [tocQuery, setTocQuery] = useState("");
   const [serverVolumes, setServerVolumes] = useState<VolumeEntry[]>([]);
   const [selectedVolume, setSelectedVolume] = useState<number | "all">("all");
@@ -356,13 +416,20 @@ export function TextReaderPage() {
     }
   };
 
+  const toggleSpreadMode = (next?: "single" | "spread") => {
+    setSpreadMode((prev) => {
+      const val = next ?? (prev === "spread" ? "single" : "spread");
+      try {
+        localStorage.setItem("perpus_reader_spread", val);
+      } catch {
+        // Abaikan error penyimpanan lokal
+      }
+      return val;
+    });
+  };
+
   const handleTranslate = async (sheetNum: number) => {
     if (!slug) return;
-    if (user && user.tier !== "pro" && user.role !== "super_admin") {
-      setAiGateNotice("Terjemah & Harakat AI tersedia pada Paket Pro AI. Membaca kitab, daftar isi, Stabilo, simpan terakhir baca, dan salin rujukan tetap 100% gratis.");
-      return;
-    }
-    setAiGateNotice(null);
     if (translations[sheetNum]) {
       setTranslations((prev) => {
         const copy = { ...prev };
@@ -371,6 +438,20 @@ export function TextReaderPage() {
       });
       return;
     }
+
+    const pageObj = sheets.find((s) => s.sheet_number === sheetNum);
+    if (pageObj?.db_has_translation && pageObj.translation_id_cached) {
+      setAiGateNotice(null);
+      setTranslations((prev) => ({ ...prev, [sheetNum]: pageObj.translation_id_cached }));
+      setTranslationSources((prev) => ({ ...prev, [sheetNum]: "database" }));
+      return;
+    }
+
+    if (user && user.tier !== "pro" && user.role !== "super_admin") {
+      setAiGateNotice("Terjemah & Harakat AI tersedia pada Paket Pro AI. Membaca kitab, daftar isi, Stabilo, simpan terakhir baca, dan salin rujukan tetap 100% gratis.");
+      return;
+    }
+    setAiGateNotice(null);
     setTranslatingSheet(sheetNum);
     setSheetNotice((prev) => {
       const copy = { ...prev };
@@ -380,6 +461,7 @@ export function TextReaderPage() {
     try {
       const res = await api.translateSheet(slug, sheetNum);
       setTranslations((prev) => ({ ...prev, [sheetNum]: res.translation_id }));
+      setTranslationSources((prev) => ({ ...prev, [sheetNum]: "llm" }));
     } catch (e) {
       const msg = e instanceof Error ? e.message : "Gagal menerjemahkan lembar.";
       setSheetNotice((prev) => ({ ...prev, [sheetNum]: { kind: "warn", text: msg } }));
@@ -390,11 +472,6 @@ export function TextReaderPage() {
 
   const handleHarakat = async (sheetNum: number) => {
     if (!slug) return;
-    if (user && user.tier !== "pro" && user.role !== "super_admin") {
-      setAiGateNotice("Terjemah & Harakat AI tersedia pada Paket Pro AI. Membaca kitab, daftar isi, Stabilo, simpan terakhir baca, dan salin rujukan tetap 100% gratis.");
-      return;
-    }
-    setAiGateNotice(null);
     if (vocalized[sheetNum]) {
       setVocalized((prev) => {
         const copy = { ...prev };
@@ -403,6 +480,23 @@ export function TextReaderPage() {
       });
       return;
     }
+
+    const pageObj = sheets.find((s) => s.sheet_number === sheetNum);
+    if (pageObj?.db_has_harakat && pageObj.content_with_harakat_cached) {
+      setAiGateNotice(null);
+      setVocalized((prev) => ({ ...prev, [sheetNum]: pageObj.content_with_harakat_cached }));
+      setSheetNotice((prev) => ({
+        ...prev,
+        [sheetNum]: { kind: "info", text: "Harakat dimuat instan dari database Perpus Islam." },
+      }));
+      return;
+    }
+
+    if (user && user.tier !== "pro" && user.role !== "super_admin") {
+      setAiGateNotice("Terjemah & Harakat AI tersedia pada Paket Pro AI. Membaca kitab, daftar isi, Stabilo, simpan terakhir baca, dan salin rujukan tetap 100% gratis.");
+      return;
+    }
+    setAiGateNotice(null);
     setVocalizingSheet(sheetNum);
     setSheetNotice((prev) => {
       const copy = { ...prev };
@@ -582,6 +676,18 @@ export function TextReaderPage() {
   const progressPct = totalSheets > 0 ? Math.min(100, Math.round((currentSheet / totalSheets) * 100)) : 0;
   const activeVol = activePageMeta?.volume_number || 1;
   const hasAnyTranslation = splitTranslation && Object.keys(translations).length > 0;
+  const isSpread = spreadMode === "spread";
+  const sheetPairs = useMemo(() => {
+    const groups: BookPage[][] = [];
+    if (!isSpread) {
+      for (const s of sheets) groups.push([s]);
+    } else {
+      for (let i = 0; i < sheets.length; i += 2) {
+        groups.push(sheets.slice(i, i + 2));
+      }
+    }
+    return groups;
+  }, [sheets, isSpread]);
 
   return (
     <div className="min-h-dvh bg-bg text-text pb-28">
@@ -621,7 +727,7 @@ export function TextReaderPage() {
                 disabled={savingProgress || loading || !book}
                 aria-label="Simpan terakhir baca"
                 title="Simpan posisi terakhir baca"
-                className={`h-9 px-2.5 sm:px-3 rounded-pill border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
+                className={`h-9 px-2.5 sm:px-3 rounded-pill border text-xs font-semibold inline-flex items-center gap-1.5 ${
                   savedSheet === currentSheet
                     ? "bg-success-surface border-success text-success"
                     : "bg-surface border-border text-text hover:bg-surface-subtle"
@@ -639,10 +745,26 @@ export function TextReaderPage() {
 
               <button
                 type="button"
+                onClick={() => toggleSpreadMode()}
+                aria-label="Mode dua halaman kitab"
+                aria-pressed={isSpread}
+                title="Mode baca 2 halaman kitab (PC/Landscape)"
+                className={`hidden lg:inline-flex h-9 px-3 rounded-pill border text-xs font-semibold items-center gap-1.5 ${
+                  isSpread
+                    ? "bg-accent text-on-accent border-accent"
+                    : "bg-surface border-border text-text hover:bg-surface-subtle"
+                }`}
+              >
+                <BookOpenCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>2 Halaman</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setSearchOpen((v) => !v)}
                 aria-label="Cari ibarat dalam kitab"
                 aria-expanded={searchOpen}
-                className={`w-9 h-9 rounded-pill border inline-flex items-center justify-center transition-colors ${
+                className={`w-9 h-9 rounded-pill border inline-flex items-center justify-center ${
                   searchOpen
                     ? "bg-accent text-on-accent border-accent"
                     : "bg-surface border-border text-text hover:bg-surface-subtle"
@@ -655,7 +777,7 @@ export function TextReaderPage() {
                 type="button"
                 onClick={() => setSettingsOpen(true)}
                 aria-label="Pengaturan baca"
-                className={`w-9 h-9 rounded-pill border inline-flex items-center justify-center transition-colors ${
+                className={`w-9 h-9 rounded-pill border inline-flex items-center justify-center ${
                   settingsOpen
                     ? "bg-accent text-on-accent border-accent"
                     : "bg-surface border-border text-text hover:bg-surface-subtle"
@@ -730,7 +852,11 @@ export function TextReaderPage() {
         </header>
       </div>
 
-      <main className={`${hasAnyTranslation ? "max-w-5xl" : "max-w-3xl"} mx-auto px-4 pt-5 flex flex-col gap-6 transition-all`}>
+      <main
+        className={`${
+          isSpread || hasAnyTranslation ? "max-w-6xl" : "max-w-3xl"
+        } mx-auto px-4 pt-5 flex flex-col gap-6 transition-all`}
+      >
         {error && <ErrorBanner message={error} />}
 
         {saveToast && (
@@ -793,206 +919,240 @@ export function TextReaderPage() {
         )}
 
         {!loading &&
-          sheets.map((page) => {
-            const useCachedHarakat =
-              preferences.prefer_harakat && Boolean(page.content_with_harakat_cached);
-            const rawText =
-              vocalized[page.sheet_number] ||
-              (useCachedHarakat ? page.content_with_harakat_cached : page.content_arabic_raw);
-            const arabicText = sanitizeArabicText(rawText);
-            const sentences = arabicText.split("،").filter((s) => s.trim().length > 0);
-            const isSheetSaved = savedSheet === page.sheet_number;
-            const hasSearchMatch =
-              Boolean(normalizedQuery) &&
-              normalizeArabicForSearch(arabicText).includes(normalizedQuery);
-            const hasTrans = Boolean(translations[page.sheet_number]);
-            const showSplitCard = splitTranslation && hasTrans;
+          sheetPairs.map((pair) => {
+            const renderCard = (page: BookPage, spreadSide?: "right" | "left") => {
+              const useCachedHarakat =
+                preferences.prefer_harakat && Boolean(page.content_with_harakat_cached);
+              const rawText =
+                vocalized[page.sheet_number] ||
+                (useCachedHarakat ? page.content_with_harakat_cached : page.content_arabic_raw);
+              const arabicText = sanitizeArabicText(rawText);
+              const sentences = arabicText.split("،").filter((s) => s.trim().length > 0);
+              const isSheetSaved = savedSheet === page.sheet_number;
+              const hasSearchMatch =
+                Boolean(normalizedQuery) &&
+                normalizeArabicForSearch(arabicText).includes(normalizedQuery);
+              const hasTrans = Boolean(translations[page.sheet_number]);
+              const showSplitCard = !isSpread && splitTranslation && hasTrans;
+              const spreadEdgeCls =
+                spreadSide === "right"
+                  ? "lg:rounded-l-none lg:shadow-[inset_16px_0_24px_-18px_rgba(0,0,0,0.35)]"
+                  : spreadSide === "left"
+                  ? "lg:rounded-r-none lg:border-r-0 lg:shadow-[inset_-16px_0_24px_-18px_rgba(0,0,0,0.35)]"
+                  : "";
 
-            return (
-              <article
-                id={`sheet-${page.sheet_number}`}
-                data-sheet-number={page.sheet_number}
-                key={page.id}
-                onMouseEnter={() => setCurrentSheet(page.sheet_number)}
-                className={`bg-paper-reader border rounded-xl p-6 sm:p-9 shadow-card flex flex-col gap-5 transition-colors ${
-                  hasSearchMatch
-                    ? "border-gold ring-2 ring-gold/30"
-                    : isSheetSaved
-                    ? "border-accent/60"
-                    : "border-border"
-                }`}
-              >
-                {/* Header berjalan tiap lembar */}
-                <div className="flex items-center justify-between gap-3 pb-3 border-b border-gold/25 text-xs text-muted">
-                  <span
-                    lang={/[\u0600-\u06FF]/.test(page.chapter_title) ? "ar" : "id"}
-                    dir={/[\u0600-\u06FF]/.test(page.chapter_title) ? "rtl" : "ltr"}
-                    className="font-arabic-uthmanic truncate"
-                  >
-                    {page.chapter_title}
-                  </span>
-                  <span lang="ar" dir="rtl" className="font-arabic-uthmanic shrink-0 text-gold">
-                    {book?.title_arabic}
-                  </span>
-                </div>
+              return (
+                <article
+                  id={`sheet-${page.sheet_number}`}
+                  data-sheet-number={page.sheet_number}
+                  key={page.id}
+                  dir="ltr"
+                  onMouseEnter={() => setCurrentSheet(page.sheet_number)}
+                  className={`bg-paper-reader border rounded-xl p-6 sm:p-8 shadow-card flex flex-col justify-between gap-5 transition-colors ${spreadEdgeCls} ${
+                    hasSearchMatch
+                      ? "border-gold ring-2 ring-gold/30"
+                      : isSheetSaved
+                      ? "border-accent/60"
+                      : "border-border"
+                  }`}
+                >
+                  <div className="flex flex-col gap-5">
+                    {/* Header berjalan tiap lembar */}
+                    <div className="flex items-center justify-between gap-3 pb-3 border-b border-gold/25 text-xs text-muted">
+                      <span
+                        lang={/[\u0600-\u06FF]/.test(page.chapter_title) ? "ar" : "id"}
+                        dir={/[\u0600-\u06FF]/.test(page.chapter_title) ? "rtl" : "ltr"}
+                        className="font-arabic-uthmanic truncate"
+                      >
+                        {page.chapter_title}
+                      </span>
+                      <span lang="ar" dir="rtl" className="font-arabic-uthmanic shrink-0 text-gold">
+                        {book?.title_arabic}
+                      </span>
+                    </div>
 
-                {/* Isi Arab + Terjemah (Inline atau Split Berdampingan di Desktop) */}
-                <div className={showSplitCard ? "grid grid-cols-1 lg:grid-cols-2 gap-6 items-start" : "flex flex-col gap-4"}>
-                  <div className="flex flex-col gap-2">
-                    <p
-                      lang="ar"
-                      dir="rtl"
-                      style={{ fontSize: `${fontSizeRem}rem`, lineHeight: 2.25 }}
-                      className={`${fontClass} text-text m-0 text-right whitespace-pre-line`}
-                    >
-                      {sentences.map((seg, idx) => {
-                        const hl = highlights.find(
-                          (h) =>
-                            h.page_or_sheet_number === page.sheet_number &&
-                            (h.selection_payload as { sentenceIdx?: number }).sentenceIdx === idx
-                        );
-                        const colorCls = hl ? `stabilo-${hl.color}` : "";
-                        const matchSeg =
-                          normalizedQuery &&
-                          normalizeArabicForSearch(seg).includes(normalizedQuery);
-                        return (
-                          <span
-                            key={idx}
-                            onClick={() => handleWordOrSentenceClick(page.sheet_number, idx)}
-                            className={`${colorCls} ${
-                              matchSeg && !colorCls ? "bg-gold-surface ring-1 ring-gold/50 rounded-sm px-0.5" : ""
-                            } ${dockOpen ? "cursor-pointer rounded-sm px-0.5" : ""}`}
-                          >
-                            {seg}
-                            {idx < sentences.length - 1 ? "،" : ""}
-                          </span>
-                        );
-                      })}
-                    </p>
-                    {vocalized[page.sheet_number] && (
-                      <p className="text-[11px] text-muted text-right m-0">
-                        Harakat AI · samakan dengan cetakan asli atau bimbingan guru
-                      </p>
+                    {/* Isi Arab rata kanan-kiri (Justify) + Terjemah (Inline atau Split di Desktop) */}
+                    <div className={showSplitCard ? "grid grid-cols-1 lg:grid-cols-2 gap-6 items-start" : "flex flex-col gap-4"}>
+                      <div className="flex flex-col gap-2">
+                        <p
+                          lang="ar"
+                          dir="rtl"
+                          style={{ fontSize: `${fontSizeRem}rem`, lineHeight: 2.25 }}
+                          className={`${fontClass} text-text m-0 text-justify [text-align-last:right] whitespace-pre-line`}
+                        >
+                          {sentences.map((seg, idx) => {
+                            const hl = highlights.find(
+                              (h) =>
+                                h.page_or_sheet_number === page.sheet_number &&
+                                (h.selection_payload as { sentenceIdx?: number }).sentenceIdx === idx
+                            );
+                            const colorCls = hl ? `stabilo-${hl.color}` : "";
+                            const matchSeg =
+                              normalizedQuery &&
+                              normalizeArabicForSearch(seg).includes(normalizedQuery);
+                            return (
+                              <span
+                                key={idx}
+                                onClick={() => handleWordOrSentenceClick(page.sheet_number, idx)}
+                                className={`${colorCls} ${
+                                  matchSeg && !colorCls ? "bg-gold-surface ring-1 ring-gold/50 rounded-sm px-0.5" : ""
+                                } ${dockOpen ? "cursor-pointer rounded-sm px-0.5" : ""}`}
+                              >
+                                {seg}
+                                {idx < sentences.length - 1 ? "،" : ""}
+                              </span>
+                            );
+                          })}
+                        </p>
+                        {vocalized[page.sheet_number] && (
+                          <p className="text-[11px] text-muted text-right m-0">
+                            {page.db_has_harakat
+                              ? "Harakat dari database Perpus Islam"
+                              : "Harakat AI · samakan dengan cetakan asli atau bimbingan guru"}
+                          </p>
+                        )}
+                      </div>
+
+                      {hasTrans && (
+                        <div className="bg-surface border border-border rounded-lg p-4 flex flex-col gap-2">
+                          <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-accent uppercase tracking-wide">
+                            <span>Terjemahan Indonesia</span>
+                            <button
+                              type="button"
+                              onClick={() => handleTranslate(page.sheet_number)}
+                              className="text-muted hover:text-text font-semibold normal-case"
+                            >
+                              Sembunyikan
+                            </button>
+                          </div>
+                          <p className="text-sm text-text leading-relaxed m-0 whitespace-pre-line">
+                            {translations[page.sheet_number]}
+                          </p>
+                          <p className="text-[11px] text-muted m-0">
+                            {translationSources[page.sheet_number] === "database"
+                              ? "Tersimpan permanen di database Perpus Islam · rujuk teks Arab aslinya."
+                              : "Terjemahan otomatis AI · rujuk teks Arab aslinya untuk ketepatan makna."}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+
+                    {sheetNotice[page.sheet_number] && (
+                      <div
+                        role="status"
+                        className={`rounded-lg border px-4 py-3 text-xs leading-relaxed flex flex-wrap items-center justify-between gap-2 ${
+                          sheetNotice[page.sheet_number].kind === "warn"
+                            ? "border-border bg-gold-surface text-text"
+                            : "border-border bg-surface text-muted"
+                        }`}
+                      >
+                        <span>{sheetNotice[page.sheet_number].text}</span>
+                        {sheetNotice[page.sheet_number].text.includes("/admin") &&
+                          user?.role === "super_admin" && (
+                            <Link to="/admin" className="font-bold text-accent whitespace-nowrap hover:underline">
+                              Buka Pengaturan AI (/admin)
+                            </Link>
+                          )}
+                      </div>
                     )}
                   </div>
 
-                  {hasTrans && (
-                    <div className="bg-surface border border-border rounded-lg p-4 flex flex-col gap-2">
-                      <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-accent uppercase tracking-wide">
-                        <span>Terjemahan Indonesia</span>
+                  {/* Kaki kartu ringkas dengan nomor cetak di tengah + tombol aksi rapi */}
+                  <div className="pt-3 border-t border-gold/20 flex flex-col gap-3">
+                    <div className="flex items-center justify-center gap-3 text-xs text-muted tabular-nums">
+                      <span className="font-arabic-uthmanic text-sm text-gold" dir="rtl">
+                        ـ {toArabicNumerals(page.page_number)} ـ
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        Jilid {page.volume_number} · Hlm {page.page_number} · Lembar {page.sheet_number}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-center sm:justify-between gap-2">
+                      <div className="flex flex-wrap items-center justify-center gap-2">
                         <button
                           type="button"
+                          disabled={translatingSheet === page.sheet_number}
                           onClick={() => handleTranslate(page.sheet_number)}
-                          className="text-muted hover:text-text font-semibold normal-case"
+                          className="h-9 px-3.5 rounded-pill border border-border bg-surface text-xs font-semibold text-text hover:bg-surface-subtle disabled:opacity-60"
                         >
-                          Sembunyikan
+                          {translatingSheet === page.sheet_number
+                            ? "Menerjemahkan..."
+                            : translations[page.sheet_number]
+                            ? "Sembunyikan terjemah"
+                            : page.db_has_translation
+                            ? "Terjemahan (DB)"
+                            : "Terjemahkan"}
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={vocalizingSheet === page.sheet_number}
+                          onClick={() => handleHarakat(page.sheet_number)}
+                          className="h-9 px-3.5 rounded-pill border border-border bg-surface text-xs font-semibold text-text hover:bg-surface-subtle disabled:opacity-60"
+                        >
+                          {vocalizingSheet === page.sheet_number
+                            ? "Memberi harakat..."
+                            : vocalized[page.sheet_number]
+                            ? "Teks asli"
+                            : page.db_has_harakat
+                            ? "Harakat (DB)"
+                            : "Beri harakat"}
                         </button>
                       </div>
-                      <p className="text-sm text-text leading-relaxed m-0 whitespace-pre-line">
-                        {translations[page.sheet_number]}
-                      </p>
-                      <p className="text-[11px] text-muted m-0">
-                        Terjemahan otomatis AI · rujuk teks Arab aslinya untuk ketepatan makna.
-                      </p>
-                    </div>
-                  )}
-                </div>
 
-                {sheetNotice[page.sheet_number] && (
-                  <div
-                    role="status"
-                    className={`rounded-lg border px-4 py-3 text-xs leading-relaxed flex flex-wrap items-center justify-between gap-2 ${
-                      sheetNotice[page.sheet_number].kind === "warn"
-                        ? "border-border bg-gold-surface text-text"
-                        : "border-border bg-surface text-muted"
-                    }`}
-                  >
-                    <span>{sheetNotice[page.sheet_number].text}</span>
-                    {sheetNotice[page.sheet_number].text.includes("/admin") &&
-                      user?.role === "super_admin" && (
-                        <Link to="/admin" className="font-bold text-accent whitespace-nowrap hover:underline">
-                          Buka Pengaturan AI (/admin)
-                        </Link>
-                      )}
-                  </div>
-                )}
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        <button
+                          type="button"
+                          disabled={savingProgress}
+                          onClick={() => handleSaveLastRead(page)}
+                          className={`h-9 px-3.5 rounded-pill border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
+                            isSheetSaved
+                              ? "bg-success-surface border-success text-success"
+                              : "bg-surface border-border text-text hover:bg-surface-subtle"
+                          }`}
+                        >
+                          {isSheetSaved ? (
+                            <BookmarkCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                          ) : (
+                            <Bookmark className="w-3.5 h-3.5" aria-hidden="true" />
+                          )}
+                          <span>{isSheetSaved ? "Posisi tersimpan" : "Simpan posisi"}</span>
+                        </button>
 
-                {/* Kaki kartu ringkas dengan nomor cetak di tengah + tombol aksi rapi */}
-                <div className="pt-3 border-t border-gold/20 flex flex-col gap-3">
-                  <div className="flex items-center justify-center gap-3 text-xs text-muted tabular-nums">
-                    <span className="font-arabic-uthmanic text-sm text-gold" dir="rtl">
-                      ـ {toArabicNumerals(page.page_number)} ـ
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span>
-                      Jilid {page.volume_number} · Hlm {page.page_number} · Lembar {page.sheet_number}
-                    </span>
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-center sm:justify-between gap-2">
-                    <div className="flex flex-wrap items-center justify-center gap-2">
-                      <button
-                        type="button"
-                        disabled={translatingSheet === page.sheet_number}
-                        onClick={() => handleTranslate(page.sheet_number)}
-                        className="h-9 px-3.5 rounded-pill border border-border bg-surface text-xs font-semibold text-text hover:bg-surface-subtle disabled:opacity-60"
-                      >
-                        {translatingSheet === page.sheet_number
-                          ? "Menerjemahkan..."
-                          : translations[page.sheet_number]
-                          ? "Sembunyikan terjemah"
-                          : "Terjemahkan"}
-                      </button>
-
-                      <button
-                        type="button"
-                        disabled={vocalizingSheet === page.sheet_number}
-                        onClick={() => handleHarakat(page.sheet_number)}
-                        className="h-9 px-3.5 rounded-pill border border-border bg-surface text-xs font-semibold text-text hover:bg-surface-subtle disabled:opacity-60"
-                      >
-                        {vocalizingSheet === page.sheet_number
-                          ? "Memberi harakat..."
-                          : vocalized[page.sheet_number]
-                          ? "Teks asli"
-                          : "Beri harakat"}
-                      </button>
-                    </div>
-
-                    <div className="flex flex-wrap items-center justify-center gap-2">
-                      <button
-                        type="button"
-                        disabled={savingProgress}
-                        onClick={() => handleSaveLastRead(page)}
-                        className={`h-9 px-3.5 rounded-pill border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
-                          isSheetSaved
-                            ? "bg-success-surface border-success text-success"
-                            : "bg-surface border-border text-text hover:bg-surface-subtle"
-                        }`}
-                      >
-                        {isSheetSaved ? (
-                          <BookmarkCheck className="w-3.5 h-3.5" aria-hidden="true" />
-                        ) : (
-                          <Bookmark className="w-3.5 h-3.5" aria-hidden="true" />
-                        )}
-                        <span>{isSheetSaved ? "Posisi tersimpan" : "Simpan posisi"}</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => copyIbaratWithCitation(page)}
-                        className="h-9 px-3.5 rounded-pill border border-border bg-surface text-xs font-semibold text-text inline-flex items-center gap-1.5 hover:bg-surface-subtle"
-                      >
-                        {copiedSheet === page.sheet_number ? (
-                          <Check className="w-3.5 h-3.5 text-success" aria-hidden="true" />
-                        ) : (
-                          <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                        )}
-                        <span>{copiedSheet === page.sheet_number ? "Tersalin" : "Salin rujukan"}</span>
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() => copyIbaratWithCitation(page)}
+                          className="h-9 px-3.5 rounded-pill border border-border bg-surface text-xs font-semibold text-text inline-flex items-center gap-1.5 hover:bg-surface-subtle"
+                        >
+                          {copiedSheet === page.sheet_number ? (
+                            <Check className="w-3.5 h-3.5 text-success" aria-hidden="true" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                          )}
+                          <span>{copiedSheet === page.sheet_number ? "Tersalin" : "Salin rujukan"}</span>
+                        </button>
+                      </div>
                     </div>
                   </div>
-                </div>
-              </article>
+                </article>
+              );
+            };
+
+            if (!isSpread) {
+              return renderCard(pair[0]);
+            }
+
+            return (
+              <div
+                key={`spread-${pair[0].sheet_number}`}
+                dir="rtl"
+                className="grid grid-cols-1 lg:grid-cols-2 lg:gap-0 gap-6 items-stretch"
+              >
+                {renderCard(pair[0], pair.length > 1 ? "right" : undefined)}
+                {pair[1] && renderCard(pair[1], "left")}
+              </div>
             );
           })}
 
@@ -1208,6 +1368,37 @@ export function TextReaderPage() {
                     }`}
                   >
                     Tanpa harakat (ب)
+                  </button>
+                </div>
+              </div>
+
+              {/* Tampilan halaman PC / Landscape (1 Halaman vs 2 Halaman Kitab RTL) */}
+              <div className="flex flex-col gap-2">
+                <span className="text-xs font-bold text-text">Tata letak halaman (PC / Landscape)</span>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    aria-pressed={!isSpread}
+                    onClick={() => toggleSpreadMode("single")}
+                    className={`h-10 rounded-pill border text-xs font-semibold ${
+                      !isSpread
+                        ? "bg-accent text-on-accent border-accent"
+                        : "bg-surface text-text border-border hover:bg-surface-subtle"
+                    }`}
+                  >
+                    1 Halaman
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={isSpread}
+                    onClick={() => toggleSpreadMode("spread")}
+                    className={`h-10 rounded-pill border text-xs font-semibold ${
+                      isSpread
+                        ? "bg-accent text-on-accent border-accent"
+                        : "bg-surface text-text border-border hover:bg-surface-subtle"
+                    }`}
+                  >
+                    2 Halaman (Kitab)
                   </button>
                 </div>
               </div>

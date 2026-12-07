@@ -77,11 +77,21 @@ const RUNTIME_DDL: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_corpus_pages_book_sheet ON corpus_pages (book_id, sheet_number)",
     "CREATE INDEX IF NOT EXISTS idx_corpus_pages_fts_arabic ON corpus_pages USING gin (to_tsvector('simple', content_arabic_normalized))",
     "CREATE INDEX IF NOT EXISTS idx_corpus_pages_trgm_arabic ON corpus_pages USING gin (content_arabic_normalized gin_trgm_ops)",
+    "CREATE TABLE IF NOT EXISTS corpus_sheet_enrichments (
+        book_id text NOT NULL REFERENCES corpus_books(id) ON DELETE CASCADE,
+        sheet_number int NOT NULL,
+        content_with_harakat text NOT NULL DEFAULT '',
+        translation_id text NOT NULL DEFAULT '',
+        source text NOT NULL DEFAULT 'cache',
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (book_id, sheet_number)
+    )",
     "ALTER TABLE app_kv_state ENABLE ROW LEVEL SECURITY",
     "ALTER TABLE corpus_fans ENABLE ROW LEVEL SECURITY",
     "ALTER TABLE corpus_authors ENABLE ROW LEVEL SECURITY",
     "ALTER TABLE corpus_books ENABLE ROW LEVEL SECURITY",
     "ALTER TABLE corpus_pages ENABLE ROW LEVEL SECURITY",
+    "ALTER TABLE corpus_sheet_enrichments ENABLE ROW LEVEL SECURITY",
 ];
 
 pub async fn connect_and_migrate(database_url: &str) -> Result<PgPool> {
@@ -736,4 +746,84 @@ fn make_pg_excerpt(raw: &str, normalized_query: &str) -> String {
         return snippet;
     }
     raw.chars().take(280).collect()
+}
+
+pub async fn fetch_sheet_enrichments_pg(
+    pool: &PgPool,
+    book_id: &str,
+    sheet_numbers: &[i32],
+) -> Result<std::collections::HashMap<i32, (String, String)>> {
+    let mut map = std::collections::HashMap::new();
+    if sheet_numbers.is_empty() {
+        return Ok(map);
+    }
+    let rows = sqlx::query(
+        "SELECT sheet_number, content_with_harakat, translation_id
+         FROM corpus_sheet_enrichments
+         WHERE book_id = $1 AND sheet_number = ANY($2)",
+    )
+    .bind(book_id)
+    .bind(sheet_numbers)
+    .fetch_all(pool)
+    .await?;
+
+    for row in rows {
+        let sn: i32 = row.try_get("sheet_number")?;
+        let harakat: String = row.try_get("content_with_harakat")?;
+        let trans: String = row.try_get("translation_id")?;
+        map.insert(sn, (harakat, trans));
+    }
+    Ok(map)
+}
+
+pub async fn fetch_single_enrichment_pg(
+    pool: &PgPool,
+    book_id: &str,
+    sheet_number: i32,
+) -> Result<Option<(String, String)>> {
+    let row_opt = sqlx::query(
+        "SELECT content_with_harakat, translation_id
+         FROM corpus_sheet_enrichments
+         WHERE book_id = $1 AND sheet_number = $2",
+    )
+    .bind(book_id)
+    .bind(sheet_number)
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some(row) = row_opt {
+        let harakat: String = row.try_get("content_with_harakat")?;
+        let trans: String = row.try_get("translation_id")?;
+        return Ok(Some((harakat, trans)));
+    }
+    Ok(None)
+}
+
+pub async fn upsert_sheet_enrichment_pg(
+    pool: &PgPool,
+    book_id: &str,
+    sheet_number: i32,
+    harakat: Option<&str>,
+    translation: Option<&str>,
+    source: &str,
+) -> Result<()> {
+    let h = harakat.unwrap_or("");
+    let t = translation.unwrap_or("");
+    sqlx::query(
+        "INSERT INTO corpus_sheet_enrichments (book_id, sheet_number, content_with_harakat, translation_id, source, updated_at)
+         VALUES ($1, $2, $3, $4, $5, now())
+         ON CONFLICT (book_id, sheet_number) DO UPDATE SET
+           content_with_harakat = CASE WHEN EXCLUDED.content_with_harakat <> '' THEN EXCLUDED.content_with_harakat ELSE corpus_sheet_enrichments.content_with_harakat END,
+           translation_id = CASE WHEN EXCLUDED.translation_id <> '' THEN EXCLUDED.translation_id ELSE corpus_sheet_enrichments.translation_id END,
+           source = EXCLUDED.source,
+           updated_at = now()",
+    )
+    .bind(book_id)
+    .bind(sheet_number)
+    .bind(h)
+    .bind(t)
+    .bind(source)
+    .execute(pool)
+    .await?;
+    Ok(())
 }

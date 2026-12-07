@@ -82,6 +82,8 @@ export interface BookPage {
   has_harakat: boolean;
   content_with_harakat_cached: string;
   translation_id_cached: string;
+  db_has_harakat?: boolean;
+  db_has_translation?: boolean;
 }
 
 export type StabiloColor = "yellow" | "green" | "pink" | "blue" | "orange";
