@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { PageJumpModal } from "../components/PageJumpModal";
+import { ReaderBookCover } from "../components/ProceduralBookCover";
 import { StabiloDock, StabiloTool } from "../components/StabiloDock";
 import { ErrorBanner, SkeletonGrid } from "../components/StateViews";
 import { useApp } from "../context/AppContext";
@@ -55,6 +56,26 @@ function normalizeArabicForSearch(input: string): string {
     .replace(/[أإآٱ]/g, "ا")
     .replace(/ى/g, "ي")
     .replace(/ة/g, "ه")
+    .trim();
+}
+
+function sanitizeArabicText(raw: string): string {
+  return raw
+    .replace(/<span[^>]*class=["']?matn-hr["']?[^>]*>[\s\S]*?<\/span>/gi, "\n\n")
+    .replace(/<hr\s*\/?>/gi, "\n\n")
+    .replace(/<br\s*\/?>|<\/p>|<\/div>|<div[^>]*>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&nbsp;|\u00a0/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&quot;/gi, "\"")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&#39;|&apos;/gi, "'")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => !/^[.\s·•\-_=]+$/.test(line))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
 
@@ -768,43 +789,17 @@ export function TextReaderPage() {
 
         {/* Lembar Sampul Khas Perpus Islam (di luar #sheet-1 agar E2E Stabilo pada #sheet-1 p span tetap presisi) */}
         {!loading && book && sheets[0]?.sheet_number === 1 && (
-          <section
-            aria-label="Sampul kitab"
-            className="relative overflow-hidden rounded-xl border border-gold/40 bg-accent text-on-accent p-7 sm:p-10 shadow-card text-center flex flex-col items-center gap-4"
-          >
-            <div className="w-full max-w-md border border-on-accent/25 rounded-lg px-5 py-7 flex flex-col items-center gap-3 bg-accent-hover/35">
-              <p lang="ar" dir="rtl" className="font-arabic-uthmanic text-lg text-on-accent/90 m-0">
-                بِسْمِ اللّٰهِ الرَّحْمٰنِ الرَّحِيْمِ
-              </p>
-              <div className="w-24 h-px bg-on-accent/35" aria-hidden="true" />
-              <h1 lang="ar" dir="rtl" className="font-arabic-uthmanic text-2xl sm:text-3xl font-bold text-on-accent m-0 leading-relaxed">
-                {book.title_arabic}
-              </h1>
-              <p className="text-xs sm:text-sm text-on-accent/90 font-semibold m-0">
-                {book.author_name}
-              </p>
-              <div className="flex flex-wrap items-center justify-center gap-2 pt-2 text-[11px] font-semibold">
-                <span className="px-3 py-1 rounded-pill bg-on-accent/15 text-on-accent">
-                  {book.fan_name}
-                </span>
-                <span className="px-3 py-1 rounded-pill bg-on-accent/15 text-on-accent tabular-nums">
-                  {book.total_volumes} Jilid · {totalSheets} Lembar
-                </span>
-              </div>
-            </div>
-            <span className="text-[11px] tracking-wide uppercase text-on-accent/75 font-semibold">
-              Perpus Islam · Khazanah Turats Digital
-            </span>
-          </section>
+          <ReaderBookCover book={book} totalSheets={totalSheets} />
         )}
 
         {!loading &&
           sheets.map((page) => {
             const useCachedHarakat =
               preferences.prefer_harakat && Boolean(page.content_with_harakat_cached);
-            const arabicText =
+            const rawText =
               vocalized[page.sheet_number] ||
               (useCachedHarakat ? page.content_with_harakat_cached : page.content_arabic_raw);
+            const arabicText = sanitizeArabicText(rawText);
             const sentences = arabicText.split("،").filter((s) => s.trim().length > 0);
             const isSheetSaved = savedSheet === page.sheet_number;
             const hasSearchMatch =
@@ -848,7 +843,7 @@ export function TextReaderPage() {
                       lang="ar"
                       dir="rtl"
                       style={{ fontSize: `${fontSizeRem}rem`, lineHeight: 2.25 }}
-                      className={`${fontClass} text-text m-0 text-right`}
+                      className={`${fontClass} text-text m-0 text-right whitespace-pre-line`}
                     >
                       {sentences.map((seg, idx) => {
                         const hl = highlights.find(

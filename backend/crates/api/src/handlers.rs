@@ -1113,6 +1113,90 @@ fn has_readable_letters(s: &str) -> bool {
     })
 }
 
+/// Membersihkan tag HTML mentah Shamela/Maktabah, entitas HTML, dan baris titik-titik pemisah.
+fn sanitize_book_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch == '<' {
+            let mut tag = String::new();
+            while let Some(&next_ch) = chars.peek() {
+                chars.next();
+                if next_ch == '>' {
+                    break;
+                }
+                tag.push(next_ch);
+            }
+            let lower = tag.trim().to_ascii_lowercase();
+            if lower.contains("matn-hr") || lower.starts_with("hr") {
+                if !out.ends_with("\n\n") {
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push('\n');
+                }
+            } else if lower.starts_with("br")
+                || lower.starts_with("/p")
+                || lower.starts_with("/div")
+                || lower.starts_with("/li")
+                || lower.starts_with("/h")
+                || lower.starts_with("div")
+                || lower.starts_with("p ")
+                || lower == "p"
+            {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+        } else if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else if ch == '\u{00a0}' {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+
+    let decoded = out
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'");
+
+    let mut clean_lines: Vec<String> = Vec::new();
+    let mut empty_run = 0usize;
+    for line in decoded.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !clean_lines.is_empty() && empty_run == 0 {
+                clean_lines.push(String::new());
+                empty_run = 1;
+            }
+            continue;
+        }
+        let is_dot_separator = trimmed
+            .chars()
+            .all(|c| matches!(c, '.' | '·' | '•' | '-' | '_' | '=' | ' '));
+        if is_dot_separator {
+            continue;
+        }
+        empty_run = 0;
+        clean_lines.push(trimmed.to_string());
+    }
+
+    while clean_lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+        clean_lines.pop();
+    }
+    clean_lines.join("\n")
+}
+
 fn clean_chapter_title(raw: &str) -> String {
     let mut s = raw
         .replace("###", " ")
@@ -1421,6 +1505,10 @@ pub async fn get_book_sheets(
         } else {
             cleaned
         };
+        p.content_arabic_raw = sanitize_book_html(&p.content_arabic_raw);
+        if !p.content_with_harakat_cached.is_empty() {
+            p.content_with_harakat_cached = sanitize_book_html(&p.content_with_harakat_cached);
+        }
     }
 
     Ok(Json(serde_json::json!({
@@ -1486,11 +1574,12 @@ pub async fn translate_sheet(
         return Err(forbidden("Kuota terjemah AI telah mencapai batas harian Anda."));
     }
 
+    let clean_raw = sanitize_book_html(&page.content_arabic_raw);
     let cfg = state.effective_config().await;
     let (translation_id, source) = match translate_arabic_page(
         &cfg,
         &book.title_latin,
-        &page.content_arabic_raw,
+        &clean_raw,
     )
     .await
     {
@@ -1577,18 +1666,24 @@ pub async fn vocalize_sheet_harakat(
         return Err(forbidden("Kuota terjemah/harakat AI telah mencapai batas harian Anda."));
     }
 
+    let clean_raw = sanitize_book_html(&page.content_arabic_raw);
+    let clean_cached_harakat = if page.content_with_harakat_cached.trim().is_empty() {
+        String::new()
+    } else {
+        sanitize_book_html(&page.content_with_harakat_cached)
+    };
     let cfg = state.effective_config().await;
     let (content_with_harakat, source) =
-        match vocalize_arabic_page(&cfg, &page.content_arabic_raw).await {
+        match vocalize_arabic_page(&cfg, &clean_raw).await {
             Ok(Some(text)) => (text, "llm"),
             _ => {
-                if !page.content_with_harakat_cached.trim().is_empty() {
-                    (page.content_with_harakat_cached.clone(), "cache")
+                if !clean_cached_harakat.trim().is_empty() {
+                    (clean_cached_harakat, "cache")
                 } else if page.has_harakat {
                     let remaining = (limit - user.translate_quota_used).max(0);
                     return Ok(Json(serde_json::json!({
                         "sheet": sheet,
-                        "content_with_harakat": page.content_arabic_raw,
+                        "content_with_harakat": clean_raw,
                         "source": "already_vocalized",
                         "note": "Teks lembar ini sudah dilengkapi harakat asli.",
                         "quota_remaining": remaining,
@@ -3084,5 +3179,18 @@ mod tests {
         assert_eq!(chs[0]["title"], "مقدمة");
         assert_eq!(chs[0]["end_sheet"], 2);
         assert_eq!(chs[1]["title"], "فصل في الطهارة");
+    }
+
+    #[test]
+    fn sanitize_book_html_strips_shamela_tags_and_dots() {
+        let raw = "<div dir=\"rtl\" id=\"book-container\">\n<span class=\"matn\">بسم الله الرحمن الرحيم\n</span><span class=\"matn-hr\">\u{00a0}</span>وها أنا أشرع\n<span class=\"matn\">. . . . . . .\n. . . .\n</span><span class=\"matn-hr\">\u{00a0}</span>فيه &amp; أكثر.";
+        let cleaned = sanitize_book_html(raw);
+        assert!(!cleaned.contains('<'));
+        assert!(!cleaned.contains('>'));
+        assert!(!cleaned.contains("book-container"));
+        assert!(!cleaned.contains(". . . ."));
+        assert!(cleaned.contains("بسم الله الرحمن الرحيم"));
+        assert!(cleaned.contains("وها أنا أشرع"));
+        assert!(cleaned.contains("فيه & أكثر."));
     }
 }
