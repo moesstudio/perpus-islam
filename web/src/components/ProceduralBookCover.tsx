@@ -274,20 +274,38 @@ export function ProceduralBookCover({
   );
 }
 
-/** Lembar sampul penuh berornamen Islami di bagian awal halaman baca kitab */
+function toArabicDigitsCover(num: number): string {
+  const digits = ["٠", "١", "٢", "٣", "٤", "٥", "٦", "٧", "٨", "٩"];
+  return String(num)
+    .split("")
+    .map((ch) => (ch >= "0" && ch <= "9" ? digits[Number(ch)] : ch))
+    .join("");
+}
+
+/** Lembar sampul penuh berornamen Islami di bagian awal kitab / tiap Jilid */
 export function ReaderBookCover({
   book,
   totalSheets,
+  volumeNumber,
+  totalVolumes,
+  isPrimaryHeading = true,
 }: {
   book: Book;
   totalSheets: number;
+  volumeNumber?: number;
+  totalVolumes?: number;
+  isPrimaryHeading?: boolean;
 }) {
   const uid = useId().replace(/:/g, "");
   const p = resolvePalette(book);
+  const volTotal = Math.max(book.total_volumes || 1, totalVolumes || 1);
+  const hasVolumes = volTotal > 1 && typeof volumeNumber === "number" && volumeNumber >= 1;
+  const label = hasVolumes && volumeNumber !== 1 ? `Sampul Jilid ${volumeNumber}` : "Sampul kitab";
+  const TitleTag = isPrimaryHeading ? "h1" : "h2";
 
   return (
     <section
-      aria-label="Sampul kitab"
+      aria-label={label}
       style={{
         background: `radial-gradient(circle at 50% 28%, ${p.bgFrom} 0%, ${p.bgVia} 56%, ${p.bgTo} 100%)`,
         borderColor: p.goldSoft,
@@ -396,22 +414,40 @@ export function ReaderBookCover({
           </p>
         </div>
 
-        {/* Kartus judul Arab utama */}
+        {/* Kartus judul Arab utama + Medali Jilid */}
         <div
           style={{
             borderColor: p.goldSoft,
             background: "rgba(0, 0, 0, 0.28)",
           }}
-          className="relative z-10 w-full max-w-lg rounded-xl border px-5 py-4 sm:px-7 sm:py-5 shadow-card"
+          className="relative z-10 w-full max-w-lg rounded-xl border px-5 py-4 sm:px-7 sm:py-5 shadow-card flex flex-col items-center gap-3"
         >
-          <h1
+          {hasVolumes && (
+            <div
+              style={{
+                backgroundColor: p.badgeBg,
+                borderColor: p.gold,
+                color: p.gold,
+              }}
+              className="px-4 py-1 rounded-pill border inline-flex items-center gap-2 text-xs font-bold"
+            >
+              <span lang="ar" dir="rtl" className="font-arabic-uthmanic text-base leading-none">
+                الجزء {toArabicDigitsCover(volumeNumber!)}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className="tabular-nums">
+                Jilid {volumeNumber} dari {volTotal}
+              </span>
+            </div>
+          )}
+          <TitleTag
             lang="ar"
             dir="rtl"
             style={{ color: p.ivory }}
             className="font-arabic-uthmanic text-2xl sm:text-3xl font-bold m-0 leading-relaxed"
           >
             {book.title_arabic}
-          </h1>
+          </TitleTag>
         </div>
 
         {/* Pemisah berhias berlian + Pengarang */}
@@ -437,7 +473,7 @@ export function ReaderBookCover({
             style={{ backgroundColor: p.badgeBg, color: p.ivory, borderColor: p.goldSoft }}
             className="px-3.5 py-1 rounded-pill border tabular-nums"
           >
-            {book.total_volumes} Jilid · {totalSheets} Lembar
+            {hasVolumes ? `Jilid ${volumeNumber} / ${volTotal}` : `${volTotal} Jilid`} · {totalSheets} Lembar
           </span>
         </div>
 

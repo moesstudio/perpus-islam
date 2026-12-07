@@ -677,17 +677,77 @@ export function TextReaderPage() {
   const activeVol = activePageMeta?.volume_number || 1;
   const hasAnyTranslation = splitTranslation && Object.keys(translations).length > 0;
   const isSpread = spreadMode === "spread";
+
+  const volumeStartSheets = useMemo(() => {
+    const map = new Map<number, number>();
+    if (sheets.length > 0 && sheets[0].sheet_number === 1) {
+      map.set(1, Math.max(1, sheets[0].volume_number || 1));
+    }
+    for (const v of serverVolumes) {
+      if (v.start_sheet >= 1 && !map.has(v.start_sheet)) {
+        map.set(v.start_sheet, Math.max(1, v.volume || 1));
+      }
+    }
+    for (let i = 1; i < sheets.length; i++) {
+      const prev = sheets[i - 1];
+      const curr = sheets[i];
+      if (curr.volume_number !== prev.volume_number && !map.has(curr.sheet_number)) {
+        map.set(curr.sheet_number, Math.max(1, curr.volume_number || 1));
+      }
+    }
+    return map;
+  }, [sheets, serverVolumes]);
+
+  const firstCoverSheet = useMemo(() => {
+    for (const s of sheets) {
+      if (volumeStartSheets.has(s.sheet_number)) return s.sheet_number;
+    }
+    return null;
+  }, [sheets, volumeStartSheets]);
+
+  const chapterHeadingBySheet = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const ch of chapterItems) {
+      const clean = ch.title.trim();
+      if (clean && !/^Pasal \d+$/i.test(clean) && !map.has(ch.sheet)) {
+        map.set(ch.sheet, clean);
+      }
+    }
+    for (let i = 0; i < sheets.length; i++) {
+      const curr = sheets[i];
+      const clean = (curr.chapter_title || "").trim();
+      if (!clean || /^Pasal \d+$/i.test(clean)) continue;
+      const isNew =
+        i === 0
+          ? curr.sheet_number === 1 || volumeStartSheets.has(curr.sheet_number)
+          : clean !== (sheets[i - 1].chapter_title || "").trim();
+      if (isNew && !map.has(curr.sheet_number)) {
+        map.set(curr.sheet_number, clean);
+      }
+    }
+    return map;
+  }, [chapterItems, sheets, volumeStartSheets]);
+
   const sheetPairs = useMemo(() => {
     const groups: BookPage[][] = [];
     if (!isSpread) {
       for (const s of sheets) groups.push([s]);
     } else {
-      for (let i = 0; i < sheets.length; i += 2) {
-        groups.push(sheets.slice(i, i + 2));
+      let i = 0;
+      while (i < sheets.length) {
+        const first = sheets[i];
+        const second = sheets[i + 1];
+        if (second && !volumeStartSheets.has(second.sheet_number)) {
+          groups.push([first, second]);
+          i += 2;
+        } else {
+          groups.push([first]);
+          i += 1;
+        }
       }
     }
     return groups;
-  }, [sheets, isSpread]);
+  }, [sheets, isSpread, volumeStartSheets]);
 
   return (
     <div className="min-h-dvh bg-bg text-text pb-28">
@@ -913,13 +973,11 @@ export function TextReaderPage() {
           </div>
         )}
 
-        {/* Lembar Sampul Khas Perpus Islam (di luar #sheet-1 agar E2E Stabilo pada #sheet-1 p span tetap presisi) */}
-        {!loading && book && sheets[0]?.sheet_number === 1 && (
-          <ReaderBookCover book={book} totalSheets={totalSheets} />
-        )}
-
         {!loading &&
           sheetPairs.map((pair) => {
+            const pairVolStart = volumeStartSheets.get(pair[0].sheet_number);
+            const totalVolCount = Math.max(book?.total_volumes || 1, serverVolumes.length || 1);
+
             const renderCard = (page: BookPage, spreadSide?: "right" | "left") => {
               const useCachedHarakat =
                 preferences.prefer_harakat && Boolean(page.content_with_harakat_cached);
@@ -934,6 +992,8 @@ export function TextReaderPage() {
                 normalizeArabicForSearch(arabicText).includes(normalizedQuery);
               const hasTrans = Boolean(translations[page.sheet_number]);
               const showSplitCard = !isSpread && splitTranslation && hasTrans;
+              const bigChapterTitle = chapterHeadingBySheet.get(page.sheet_number);
+              const bigChapterArabic = bigChapterTitle ? /[\u0600-\u06FF]/.test(bigChapterTitle) : false;
               const spreadEdgeCls =
                 spreadSide === "right"
                   ? "lg:rounded-l-none lg:shadow-[inset_16px_0_24px_-18px_rgba(0,0,0,0.35)]"
@@ -970,6 +1030,33 @@ export function TextReaderPage() {
                         {book?.title_arabic}
                       </span>
                     </div>
+
+                    {/* Judul Besar Per Bab (berornamen garis emas & tanpa tag <p> agar E2E #sheet-1 p span tetap presisi) */}
+                    {bigChapterTitle && (
+                      <div className="rounded-lg border border-gold/35 bg-gold-surface/70 px-4 py-3.5 text-center flex flex-col items-center gap-2">
+                        <div className="flex items-center gap-2 opacity-80" aria-hidden="true">
+                          <span className="h-px w-8 bg-gold/60" />
+                          <span className="w-1.5 h-1.5 rotate-45 bg-gold" />
+                          <span className="h-px w-8 bg-gold/60" />
+                        </div>
+                        <h2
+                          lang={bigChapterArabic ? "ar" : "id"}
+                          dir={bigChapterArabic ? "rtl" : "ltr"}
+                          className={`${
+                            bigChapterArabic
+                              ? "font-arabic-uthmanic text-xl sm:text-2xl"
+                              : "font-display text-lg sm:text-xl"
+                          } font-bold text-gold m-0 leading-snug`}
+                        >
+                          {bigChapterTitle}
+                        </h2>
+                        <div className="flex items-center gap-2 opacity-80" aria-hidden="true">
+                          <span className="h-px w-12 bg-gold/45" />
+                          <span className="w-1 h-1 rounded-pill bg-gold" />
+                          <span className="h-px w-12 bg-gold/45" />
+                        </div>
+                      </div>
+                    )}
 
                     {/* Isi Arab rata kanan-kiri (Justify) + Terjemah (Inline atau Split di Desktop) */}
                     <div className={showSplitCard ? "grid grid-cols-1 lg:grid-cols-2 gap-6 items-start" : "flex flex-col gap-4"}>
@@ -1140,18 +1227,36 @@ export function TextReaderPage() {
               );
             };
 
+            const coverBlock =
+              book && pairVolStart !== undefined ? (
+                <ReaderBookCover
+                  book={book}
+                  totalSheets={totalSheets}
+                  volumeNumber={pairVolStart}
+                  totalVolumes={totalVolCount}
+                  isPrimaryHeading={pair[0].sheet_number === firstCoverSheet}
+                />
+              ) : null;
+
             if (!isSpread) {
-              return renderCard(pair[0]);
+              return (
+                <div key={`wrap-${pair[0].sheet_number}`} className="flex flex-col gap-6">
+                  {coverBlock}
+                  {renderCard(pair[0])}
+                </div>
+              );
             }
 
             return (
-              <div
-                key={`spread-${pair[0].sheet_number}`}
-                dir="rtl"
-                className="grid grid-cols-1 lg:grid-cols-2 lg:gap-0 gap-6 items-stretch"
-              >
-                {renderCard(pair[0], pair.length > 1 ? "right" : undefined)}
-                {pair[1] && renderCard(pair[1], "left")}
+              <div key={`spread-wrap-${pair[0].sheet_number}`} className="flex flex-col gap-6">
+                {coverBlock}
+                <div
+                  dir="rtl"
+                  className="grid grid-cols-1 lg:grid-cols-2 lg:gap-0 gap-6 items-stretch"
+                >
+                  {renderCard(pair[0], pair.length > 1 ? "right" : undefined)}
+                  {pair[1] && renderCard(pair[1], "left")}
+                </div>
               </div>
             );
           })}
