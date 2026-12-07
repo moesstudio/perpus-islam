@@ -2,6 +2,10 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+fn default_user_role() -> String {
+    "user".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
     pub id: Uuid,
@@ -11,6 +15,8 @@ pub struct User {
     #[serde(default)]
     pub google_id: Option<String>,
     pub locale: String,
+    #[serde(default = "default_user_role")]
+    pub role: String, // "user" | "super_admin"
     pub tier: String, // "free" | "pro"
     pub pro_activated_at: Option<DateTime<Utc>>,
     pub ai_daily_used: i32,
@@ -28,6 +34,7 @@ pub struct PublicUser {
     pub name: String,
     pub email: String,
     pub locale: String,
+    pub role: String,
     pub tier: String,
     pub ai_daily_used: i32,
     pub ai_daily_limit: i32,
@@ -40,18 +47,36 @@ pub struct PublicUser {
 
 impl From<&User> for PublicUser {
     fn from(u: &User) -> Self {
-        let is_pro = u.tier == "pro";
+        let is_super_admin = u.role == "super_admin";
+        let is_pro = u.tier == "pro" || is_super_admin;
         Self {
             id: u.id,
             name: u.name.clone(),
             email: u.email.clone(),
             locale: u.locale.clone(),
-            tier: u.tier.clone(),
+            role: u.role.clone(),
+            tier: if is_super_admin {
+                "pro".to_string()
+            } else {
+                u.tier.clone()
+            },
             ai_daily_used: u.ai_daily_used,
-            ai_daily_limit: if is_pro { 20 } else { 0 },
+            ai_daily_limit: if is_super_admin {
+                500
+            } else if is_pro {
+                20
+            } else {
+                0
+            },
             ai_balance_credits: u.ai_balance_credits,
             translate_quota_used: u.translate_quota_used,
-            translate_quota_limit: if is_pro { 200 } else { 0 },
+            translate_quota_limit: if is_super_admin {
+                5000
+            } else if is_pro {
+                200
+            } else {
+                0
+            },
             download_quota_used: u.download_quota_used,
             download_quota_limit: 9999,
         }

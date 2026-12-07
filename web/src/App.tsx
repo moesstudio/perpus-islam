@@ -1,3 +1,4 @@
+import { lazy, Suspense } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { AppProvider, useApp } from "./context/AppContext";
 import { ActivityPage } from "./pages/ActivityPage";
@@ -19,6 +20,10 @@ import { ReadingSettingsPage } from "./pages/ReadingSettingsPage";
 import { TanyaAiPage } from "./pages/TanyaAiPage";
 import { TermsPage } from "./pages/TermsPage";
 import { TextReaderPage } from "./pages/TextReaderPage";
+
+const AdminDashboardPage = lazy(() =>
+  import("./pages/AdminDashboardPage").then((m) => ({ default: m.AdminDashboardPage }))
+);
 
 function AppRoutes() {
   const { booting } = useApp();
@@ -60,6 +65,14 @@ function AppRoutes() {
       <Route path="/pro" element={<ProUpgradePage />} />
       <Route path="/privasi" element={<PrivacyPolicyPage />} />
       <Route path="/ketentuan" element={<TermsPage />} />
+      <Route
+        path="/admin"
+        element={
+          <Suspense fallback={<div className="p-8 text-center text-sm text-muted">Memuat Dashboard Super Admin...</div>}>
+            <AdminDashboardPage />
+          </Suspense>
+        }
+      />
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
   );

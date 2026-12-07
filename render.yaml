@@ -47,3 +47,9 @@ services:
         value: Perpus Islam <noreply@moestech.my.id>
       - key: R2_PUBLIC_BASE_URL
         sync: false
+      - key: SUPER_ADMIN_EMAIL
+        value: hello@moestech.my.id
+      - key: SUPER_ADMIN_NAME
+        value: Super Admin Perpus Islam
+      - key: SUPER_ADMIN_PASSWORD
+        sync: false

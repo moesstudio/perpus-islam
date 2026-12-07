@@ -9,6 +9,7 @@ import {
   Globe,
   HelpCircle,
   LogOut,
+  ShieldCheck,
   Sliders,
 } from "lucide-react";
 import { Link, useSearchParams } from "react-router-dom";
@@ -130,14 +131,40 @@ export function ProfilePage() {
             </div>
             <span
               className={`px-3 py-1 rounded-pill text-xs font-bold ${
-                user.tier === "pro" ? "bg-gold-surface text-gold" : "bg-surface-subtle text-text"
+                user.role === "super_admin"
+                  ? "bg-accent text-on-accent"
+                  : user.tier === "pro"
+                    ? "bg-gold-surface text-gold"
+                    : "bg-surface-subtle text-text"
               }`}
             >
-              {user.tier === "pro" ? "Pro Aktif" : "Akun Gratis"}
+              {user.role === "super_admin"
+                ? "Super Admin"
+                : user.tier === "pro"
+                  ? "Pro Aktif"
+                  : "Akun Gratis"}
             </span>
           </section>
 
-          {user.tier !== "pro" && (
+          {user.role === "super_admin" && (
+            <Link
+              to="/admin"
+              className="bg-surface border-2 border-accent rounded-xl p-4 flex items-center justify-between gap-3 text-text no-underline shadow-card hover:bg-surface-subtle"
+            >
+              <div className="flex items-center gap-3">
+                <ShieldCheck className="w-5 h-5 text-accent shrink-0" aria-hidden="true" />
+                <div>
+                  <div className="text-sm font-bold">Dashboard Super Admin</div>
+                  <div className="text-xs text-muted">
+                    Kelola pengguna, katalog kitab, lembaran teks, transaksi Pro AI, &amp; kunci API
+                  </div>
+                </div>
+              </div>
+              <ChevronRight className="w-5 h-5 text-accent shrink-0" aria-hidden="true" />
+            </Link>
+          )}
+
+          {user.tier !== "pro" && user.role !== "super_admin" && (
             <Link
               to="/pro"
               className="bg-gold-surface border border-border rounded-xl p-4 flex items-center justify-between gap-3 text-gold no-underline hover:opacity-95"

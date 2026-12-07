@@ -3,6 +3,7 @@ export interface PublicUser {
   name: string;
   email: string;
   locale: "id" | "ar" | "en";
+  role: "user" | "super_admin";
   tier: "free" | "pro";
   ai_daily_used: number;
   ai_daily_limit: number;
@@ -350,4 +351,176 @@ export const api = {
   helpFaq: () => request<{ categories: FaqCategory[] }>("/api/v1/help/faq"),
   helpAsk: (question: string) =>
     request<{ answer: string }>("/api/v1/help/ask", { method: "POST", body: JSON.stringify({ question }) }),
+
+  adminOverview: () =>
+    request<{
+      totals: {
+        users_total: number;
+        users_pro: number;
+        users_super_admin: number;
+        books_total: number;
+        authors_total: number;
+        fans_total: number;
+        pages_total: number;
+        ai_conversations_total: number;
+        ai_messages_total: number;
+        highlights_total: number;
+        orders_total: number;
+        orders_paid: number;
+        book_requests_total: number;
+      };
+      system: {
+        database: string;
+        llm_configured: boolean;
+        llm_provider: string;
+        google_oauth_configured: boolean;
+        payment_provider: string;
+        resend_configured: boolean;
+        r2_configured: boolean;
+      };
+      recent_orders: AdminOrder[];
+      recent_book_requests: AdminBookRequest[];
+      dead_letters: { job_name: string; error_message: string; failed_at: string }[];
+    }>("/api/v1/admin/overview"),
+
+  adminListUsers: (q?: string) =>
+    request<{ total: number; items: AdminUserRow[] }>(
+      `/api/v1/admin/users${q ? `?q=${encodeURIComponent(q)}` : ""}`
+    ),
+  adminUpdateUser: (
+    id: string,
+    payload: { tier?: "free" | "pro"; role?: "user" | "super_admin"; name?: string; reset_quotas?: boolean }
+  ) =>
+    request<{ user: PublicUser }>(`/api/v1/admin/users/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  adminRevokeSessions: (id: string) =>
+    request<{ revoked_sessions: number }>(`/api/v1/admin/users/${id}/revoke-sessions`, { method: "POST" }),
+  adminDeleteUser: (id: string) =>
+    request<{ deleted: boolean }>(`/api/v1/admin/users/${id}`, { method: "DELETE" }),
+
+  adminListBooks: () =>
+    request<{ books: Book[]; authors: Author[]; fans: Fan[] }>("/api/v1/admin/books"),
+  adminCreateBook: (payload: AdminCreateBookPayload) =>
+    request<{ book: Book }>("/api/v1/admin/books", { method: "POST", body: JSON.stringify(payload) }),
+  adminUpdateBook: (
+    id: string,
+    payload: { title_latin?: string; title_arabic?: string; mazhab?: string; edition_info?: string; is_featured?: boolean }
+  ) =>
+    request<{ book: Book }>(`/api/v1/admin/books/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  adminDeleteBook: (id: string) =>
+    request<{ deleted: boolean }>(`/api/v1/admin/books/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  adminListBookPages: (id: string) =>
+    request<{ book: Book; pages: BookPage[] }>(`/api/v1/admin/books/${encodeURIComponent(id)}/pages`),
+  adminCreateBookPage: (bookId: string, payload: AdminCreatePagePayload) =>
+    request<{ page: BookPage }>(`/api/v1/admin/books/${encodeURIComponent(bookId)}/pages`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  adminDeleteBookPage: (bookId: string, pageId: string) =>
+    request<{ deleted: boolean }>(
+      `/api/v1/admin/books/${encodeURIComponent(bookId)}/pages/${encodeURIComponent(pageId)}`,
+      { method: "DELETE" }
+    ),
+  adminImportBooksJson: (books: AdminCreateBookPayload[]) =>
+    request<{ imported_count: number; slugs: string[] }>("/api/v1/admin/books/import-json", {
+      method: "POST",
+      body: JSON.stringify({ books }),
+    }),
+
+  adminListOrders: () => request<{ orders: AdminOrder[] }>("/api/v1/admin/orders"),
+  adminMarkOrderPaid: (id: string) =>
+    request<{ order: AdminOrder }>(`/api/v1/admin/orders/${id}/mark-paid`, { method: "POST" }),
+
+  adminListBookRequests: () => request<{ items: AdminBookRequest[] }>("/api/v1/admin/book-requests"),
+  adminUpdateBookRequest: (id: string, status: "pending" | "approved" | "completed" | "rejected") =>
+    request<{ item: AdminBookRequest }>(`/api/v1/admin/book-requests/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ status }),
+    }),
+
+  adminGetSettings: () => request<AdminSystemSettings>("/api/v1/admin/settings"),
+  adminUpdateSettings: (payload: Partial<{
+    llm_provider: "gemini" | "openai";
+    gemini_model: string;
+    openai_model: string;
+    gemini_api_key: string;
+    openai_api_key: string;
+    payment_provider: "sandbox" | "midtrans" | "xendit";
+    announcement_banner: string;
+  }>) =>
+    request<AdminSystemSettings>("/api/v1/admin/settings", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
 };
+
+export interface AdminUserRow extends PublicUser {
+  pro_activated_at: string | null;
+  created_at: string;
+  active_sessions: number;
+  google_connected: boolean;
+}
+
+export interface AdminOrder {
+  id: string;
+  user_id: string;
+  order_type: string;
+  amount_minor: number;
+  currency: string;
+  customer_name: string;
+  customer_email: string;
+  payment_method: string;
+  status: string;
+  paid_at: string | null;
+  created_at: string;
+}
+
+export interface AdminBookRequest {
+  id: string;
+  user_id: string | null;
+  requested_title: string;
+  requested_author: string | null;
+  notes: string | null;
+  status: string;
+  created_at: string;
+}
+
+export interface AdminCreatePagePayload {
+  sheet_number?: number;
+  volume_number?: number;
+  page_number?: number;
+  chapter_title: string;
+  content_arabic_raw: string;
+  content_with_harakat_cached?: string;
+  translation_id_cached?: string;
+}
+
+export interface AdminCreateBookPayload {
+  title_latin: string;
+  title_arabic: string;
+  author_name: string;
+  author_name_arabic?: string;
+  fan_name: string;
+  mazhab?: string;
+  edition_info?: string;
+  initial_pages?: AdminCreatePagePayload[];
+}
+
+export interface AdminSystemSettings {
+  llm_provider: "gemini" | "openai";
+  gemini_model: string;
+  openai_model: string;
+  gemini_api_key_configured: boolean;
+  gemini_api_key_masked: string | null;
+  openai_api_key_configured: boolean;
+  openai_api_key_masked: string | null;
+  payment_provider: "sandbox" | "midtrans" | "xendit";
+  google_oauth_configured: boolean;
+  resend_configured: boolean;
+  announcement_banner: string;
+}

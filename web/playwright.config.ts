@@ -17,7 +17,7 @@ export default defineConfig({
   webServer: [
     {
       command:
-        "rm -f /tmp/turats-e2e-state.json && TURATS_STATE_PATH=/tmp/turats-e2e-state.json PORT=3101 ../backend/target/debug/turats-api",
+        "rm -f /tmp/turats-e2e-state.json && TURATS_STATE_PATH=/tmp/turats-e2e-state.json SUPER_ADMIN_EMAIL=admin@moestech.my.id SUPER_ADMIN_PASSWORD=TestAdminPass123! PORT=3101 ../backend/target/debug/turats-api",
       url: "http://127.0.0.1:3101/healthz",
       reuseExistingServer: false,
       timeout: 20_000,

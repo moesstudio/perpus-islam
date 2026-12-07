@@ -1,8 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use argon2::password_hash::rand_core::OsRng;
+use argon2::password_hash::{PasswordHasher, SaltString};
+use argon2::Argon2;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -55,6 +58,40 @@ pub struct DeadLetterRecord {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RuntimeSettings {
+    #[serde(default)]
+    pub llm_provider: Option<String>,
+    #[serde(default)]
+    pub gemini_model: Option<String>,
+    #[serde(default)]
+    pub openai_model: Option<String>,
+    #[serde(default)]
+    pub gemini_api_key: Option<String>,
+    #[serde(default)]
+    pub openai_api_key: Option<String>,
+    #[serde(default)]
+    pub payment_provider: Option<String>,
+    #[serde(default)]
+    pub announcement_banner: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogSnapshot {
+    pub fans: Vec<Fan>,
+    pub authors: Vec<Author>,
+    pub books: Vec<Book>,
+    pub pages: Vec<BookPage>,
+}
+
+pub struct CatalogStore {
+    pub fans: Vec<Fan>,
+    pub authors: Vec<Author>,
+    pub books: Vec<Book>,
+    pub pages: Vec<BookPage>,
+    pub search: Arc<TuratsSearchIndex>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PersistedStore {
     pub users: Vec<User>,
     pub sessions: Vec<SessionRecord>,
@@ -68,6 +105,10 @@ pub struct PersistedStore {
     pub rate_limits: HashMap<String, Vec<DateTime<Utc>>>,
     #[serde(default)]
     pub dead_letters: Vec<DeadLetterRecord>,
+    #[serde(default)]
+    pub runtime_settings: RuntimeSettings,
+    #[serde(default)]
+    pub catalog_override: Option<CatalogSnapshot>,
     pub preferences: HashMap<Uuid, UserReadingPreference>,
     pub highlights: Vec<BookHighlight>,
     pub collections: Vec<BookmarkItem>,
@@ -81,24 +122,17 @@ pub struct PersistedStore {
 pub struct AppState {
     pub config: AppConfig,
     pub db_pool: Option<PgPool>,
-    pub fans: Vec<Fan>,
-    pub authors: Vec<Author>,
-    pub books: Vec<Book>,
-    pub pages: Vec<BookPage>,
+    pub catalog: RwLock<CatalogStore>,
     pub faqs: Vec<FaqCategory>,
-    pub search: Arc<TuratsSearchIndex>,
     pub store: RwLock<PersistedStore>,
     pub state_path: Option<PathBuf>,
 }
 
 impl AppState {
     pub fn initialize(config: AppConfig, db_pool: Option<PgPool>) -> anyhow::Result<Arc<Self>> {
-        let catalog = build_seed_catalog();
-        let search = Arc::new(TuratsSearchIndex::build_in_ram(&catalog.books, &catalog.pages)?);
         let faqs = build_seed_faqs();
-
         let state_path = config.state_path.clone();
-        let store = match &state_path {
+        let mut store = match &state_path {
             Some(path) if path.exists() => {
                 let raw = fs::read_to_string(path)?;
                 serde_json::from_str(&raw).unwrap_or_default()
@@ -106,18 +140,83 @@ impl AppState {
             _ => PersistedStore::default(),
         };
 
-        Ok(Arc::new(Self {
+        let (fans, authors, books, pages) = match store.catalog_override.clone() {
+            Some(snap) if !snap.books.is_empty() => (snap.fans, snap.authors, snap.books, snap.pages),
+            _ => {
+                let seed = build_seed_catalog();
+                (seed.fans, seed.authors, seed.books, seed.pages)
+            }
+        };
+        let search = Arc::new(TuratsSearchIndex::build_in_ram(&books, &pages)?);
+
+        let bootstrap_changed = bootstrap_super_admin(&config, &mut store);
+
+        let app = Arc::new(Self {
             config,
             db_pool,
-            fans: catalog.fans,
-            authors: catalog.authors,
-            books: catalog.books,
-            pages: catalog.pages,
+            catalog: RwLock::new(CatalogStore {
+                fans,
+                authors,
+                books,
+                pages,
+                search,
+            }),
             faqs,
-            search,
             store: RwLock::new(store),
             state_path,
-        }))
+        });
+
+        if bootstrap_changed {
+            if let Ok(guard) = app.store.try_read() {
+                app.persist_snapshot(&guard);
+            }
+        }
+
+        Ok(app)
+    }
+
+    pub async fn effective_config(&self) -> AppConfig {
+        let mut cfg = self.config.clone();
+        let store = self.store.read().await;
+        let rt = &store.runtime_settings;
+        if let Some(p) = rt.llm_provider.as_deref().filter(|s| !s.trim().is_empty()) {
+            cfg.llm_provider = p.trim().to_lowercase();
+        }
+        if let Some(m) = rt.gemini_model.as_deref().filter(|s| !s.trim().is_empty()) {
+            cfg.gemini_model = m.trim().to_string();
+        }
+        if let Some(m) = rt.openai_model.as_deref().filter(|s| !s.trim().is_empty()) {
+            cfg.openai_model = m.trim().to_string();
+        }
+        if let Some(k) = rt.gemini_api_key.as_deref().filter(|s| !s.trim().is_empty()) {
+            cfg.gemini_api_key = Some(k.trim().to_string());
+        }
+        if let Some(k) = rt.openai_api_key.as_deref().filter(|s| !s.trim().is_empty()) {
+            cfg.openai_api_key = Some(k.trim().to_string());
+        }
+        if let Some(p) = rt.payment_provider.as_deref().filter(|s| !s.trim().is_empty()) {
+            cfg.payment_provider = p.trim().to_lowercase();
+        }
+        cfg
+    }
+
+    pub async fn rebuild_catalog_index_and_persist(&self) -> anyhow::Result<()> {
+        let snapshot = {
+            let mut cat = self.catalog.write().await;
+            recompute_catalog_counts(&mut cat);
+            cat.search = Arc::new(TuratsSearchIndex::build_in_ram(&cat.books, &cat.pages)?);
+            CatalogSnapshot {
+                fans: cat.fans.clone(),
+                authors: cat.authors.clone(),
+                books: cat.books.clone(),
+                pages: cat.pages.clone(),
+            }
+        };
+
+        let mut store = self.store.write().await;
+        store.catalog_override = Some(snapshot);
+        self.persist_snapshot(&store);
+        Ok(())
     }
 
     pub fn persist_snapshot(&self, snapshot: &PersistedStore) {
@@ -133,6 +232,111 @@ impl AppState {
                 let _ = fs::rename(tmp, path);
             }
         }
+    }
+}
+
+fn bootstrap_super_admin(config: &AppConfig, store: &mut PersistedStore) -> bool {
+    let Some(raw_pw) = config.super_admin_password.as_deref() else {
+        return false;
+    };
+    let pw = raw_pw.trim();
+    if pw.chars().count() < 8 {
+        tracing::warn!("SUPER_ADMIN_PASSWORD diabaikan karena kurang dari 8 karakter");
+        return false;
+    }
+
+    let email = config.super_admin_email.trim().to_lowercase();
+    if email.is_empty() {
+        return false;
+    }
+
+    let salt = SaltString::generate(&mut OsRng);
+    let Ok(password_hash) = Argon2::default()
+        .hash_password(pw.as_bytes(), &salt)
+        .map(|h| h.to_string())
+    else {
+        return false;
+    };
+
+    let now = Utc::now();
+    if let Some(existing) = store
+        .users
+        .iter_mut()
+        .find(|u| u.email.to_lowercase() == email)
+    {
+        existing.role = "super_admin".to_string();
+        existing.tier = "pro".to_string();
+        if existing.pro_activated_at.is_none() {
+            existing.pro_activated_at = Some(now);
+        }
+        existing.password_hash = password_hash;
+        if existing.name.trim().is_empty() {
+            existing.name = config.super_admin_name.clone();
+        }
+        tracing::info!("Super Admin account synchronized for {}", email);
+        return true;
+    }
+
+    let uid = Uuid::new_v4();
+    store.users.push(User {
+        id: uid,
+        name: config.super_admin_name.clone(),
+        email: email.clone(),
+        password_hash,
+        google_id: None,
+        locale: "id".to_string(),
+        role: "super_admin".to_string(),
+        tier: "pro".to_string(),
+        pro_activated_at: Some(now),
+        ai_daily_used: 0,
+        ai_daily_reset_date: local_jakarta_date(),
+        ai_balance_credits: 0,
+        translate_quota_used: 0,
+        download_quota_used: 0,
+        promoter_code: None,
+        created_at: now,
+    });
+    store
+        .preferences
+        .entry(uid)
+        .or_insert_with(|| UserReadingPreference::default_for(uid));
+    tracing::info!("Super Admin account bootstrapped for {}", email);
+    true
+}
+
+fn recompute_catalog_counts(cat: &mut CatalogStore) {
+    let mut page_counts: HashMap<String, i32> = HashMap::new();
+    for page in &cat.pages {
+        *page_counts.entry(page.book_id.clone()).or_insert(0) += 1;
+    }
+
+    for book in &mut cat.books {
+        if let Some(cnt) = page_counts.get(&book.id) {
+            book.total_digital_sheets = *cnt;
+            if book.total_pages < *cnt {
+                book.total_pages = *cnt;
+            }
+            book.has_digital_text = *cnt > 0;
+        } else {
+            book.total_digital_sheets = 0;
+        }
+    }
+
+    for fan in &mut cat.fans {
+        fan.book_count = cat.books.iter().filter(|b| b.fan_id == fan.id).count();
+    }
+
+    for author in &mut cat.authors {
+        let mut fan_ids = HashSet::new();
+        let mut count = 0;
+        for book in &cat.books {
+            if book.author_id == author.id {
+                count += 1;
+                fan_ids.insert(book.fan_id.as_str());
+            }
+        }
+        author.book_count = count;
+        author.fan_count = fan_ids.len();
     }
 }
 

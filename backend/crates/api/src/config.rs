@@ -26,6 +26,9 @@ pub struct AppConfig {
     pub resend_api_key: Option<String>,
     pub email_from: String,
     pub r2_public_base_url: Option<String>,
+    pub super_admin_email: String,
+    pub super_admin_name: String,
+    pub super_admin_password: Option<String>,
 }
 
 impl AppConfig {
@@ -84,6 +87,12 @@ impl AppConfig {
             email_from: env_non_empty("EMAIL_FROM")
                 .unwrap_or_else(|| "Perpus Islam <noreply@moestech.my.id>".to_string()),
             r2_public_base_url: env_non_empty("R2_PUBLIC_BASE_URL"),
+            super_admin_email: env_non_empty("SUPER_ADMIN_EMAIL")
+                .unwrap_or_else(|| "hello@moestech.my.id".to_string())
+                .to_lowercase(),
+            super_admin_name: env_non_empty("SUPER_ADMIN_NAME")
+                .unwrap_or_else(|| "Super Admin Perpus Islam".to_string()),
+            super_admin_password: env_non_empty("SUPER_ADMIN_PASSWORD"),
         }
     }
 
@@ -112,6 +121,9 @@ impl AppConfig {
             resend_api_key: None,
             email_from: "Perpus Islam <noreply@moestech.my.id>".to_string(),
             r2_public_base_url: None,
+            super_admin_email: "admin@moestech.my.id".to_string(),
+            super_admin_name: "Super Admin Test".to_string(),
+            super_admin_password: None,
         }
     }
 

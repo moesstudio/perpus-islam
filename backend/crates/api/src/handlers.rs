@@ -32,7 +32,7 @@ pub struct ApiErrorBody {
     pub error: String,
 }
 
-pub struct ApiErr(pub StatusCode, pub String);
+pub(crate) struct ApiErr(pub StatusCode, pub String);
 
 impl IntoResponse for ApiErr {
     fn into_response(self) -> Response {
@@ -40,15 +40,15 @@ impl IntoResponse for ApiErr {
     }
 }
 
-fn bad_req(msg: impl Into<String>) -> ApiErr {
+pub(crate) fn bad_req(msg: impl Into<String>) -> ApiErr {
     ApiErr(StatusCode::BAD_REQUEST, msg.into())
 }
 
-fn unauth(msg: impl Into<String>) -> ApiErr {
+pub(crate) fn unauth(msg: impl Into<String>) -> ApiErr {
     ApiErr(StatusCode::UNAUTHORIZED, msg.into())
 }
 
-fn forbidden(msg: impl Into<String>) -> ApiErr {
+pub(crate) fn forbidden(msg: impl Into<String>) -> ApiErr {
     ApiErr(StatusCode::FORBIDDEN, msg.into())
 }
 
@@ -119,7 +119,7 @@ async fn current_user_id_opt(state: &AppState, headers: &HeaderMap) -> Option<Uu
         .map(|s| s.user_id)
 }
 
-async fn require_user(state: &AppState, headers: &HeaderMap) -> Result<User, ApiErr> {
+pub(crate) async fn require_user(state: &AppState, headers: &HeaderMap) -> Result<User, ApiErr> {
     let uid = current_user_id_opt(state, headers)
         .await
         .ok_or_else(|| unauth("Masuk atau buat akun terlebih dahulu."))?;
@@ -143,7 +143,7 @@ fn require_book_access(_user: &User, _book: &Book) -> Result<(), ApiErr> {
     Ok(())
 }
 
-fn not_found(msg: impl Into<String>) -> ApiErr {
+pub(crate) fn not_found(msg: impl Into<String>) -> ApiErr {
     ApiErr(StatusCode::NOT_FOUND, msg.into())
 }
 
@@ -160,6 +160,7 @@ fn session_cookie_header(token: &str, secure: bool) -> HeaderValue {
 // ============================================================================
 
 pub async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let cfg = state.effective_config().await;
     let db_status = match &state.db_pool {
         Some(pool) => {
             if crate::db::health_check(pool).await {
@@ -174,9 +175,9 @@ pub async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "ok": db_status != "postgres_degraded",
         "service": "turats-api",
         "database": db_status,
-        "llm_configured": state.config.llm_configured(),
-        "oauth_google_configured": state.config.google_oauth_configured(),
-        "payment_provider": state.config.payment_provider,
+        "llm_configured": cfg.llm_configured(),
+        "oauth_google_configured": cfg.google_oauth_configured(),
+        "payment_provider": cfg.payment_provider,
     }))
 }
 
@@ -184,55 +185,89 @@ pub async fn get_home(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiErr> {
-    let free_books: Vec<&Book> = state
-        .books
-        .iter()
-        .filter(|b| b.access_tier == "free")
-        .collect();
-    let mut most_read: Vec<&Book> = state.books.iter().collect();
-    most_read.sort_by(|a, b| b.read_count.cmp(&a.read_count));
-    most_read.truncate(5);
-
-    let syafii_books: Vec<&Book> = state
-        .books
-        .iter()
-        .filter(|b| b.mazhab == "syafii")
-        .take(6)
-        .collect();
-
-    let mut continue_reading = serde_json::Value::Null;
-    if let Some(uid) = current_user_id_opt(&state, &headers).await {
-        let store = state.store.read().await;
-        if let Some(latest) = store
-            .reading_activities
+    let (free_books, most_read, syafii_books, total_books, total_authors, total_fans, total_pages, popular_fans, featured_authors, all_books) = {
+        let cat = state.catalog.read().await;
+        let free_books: Vec<Book> = cat
+            .books
             .iter()
-            .filter(|a| a.user_id == uid)
-            .max_by_key(|a| a.updated_at)
-        {
-            if let Some(book) = state.books.iter().find(|b| b.id == latest.book_id) {
-                continue_reading = serde_json::json!({
-                    "book": book,
-                    "last_volume": latest.last_volume,
-                    "last_page": latest.last_page,
-                    "last_sheet": latest.last_sheet,
-                });
+            .filter(|b| b.access_tier == "free")
+            .cloned()
+            .collect();
+        let mut most_read: Vec<Book> = cat.books.clone();
+        most_read.sort_by(|a, b| b.read_count.cmp(&a.read_count));
+        most_read.truncate(5);
+
+        let syafii_books: Vec<Book> = cat
+            .books
+            .iter()
+            .filter(|b| b.mazhab == "syafii")
+            .take(6)
+            .cloned()
+            .collect();
+        let popular_fans = cat.fans.iter().take(6).cloned().collect::<Vec<_>>();
+        let featured_authors = cat.authors.iter().take(6).cloned().collect::<Vec<_>>();
+        (
+            free_books,
+            most_read,
+            syafii_books,
+            cat.books.len(),
+            cat.authors.len(),
+            cat.fans.len(),
+            cat.pages.len(),
+            popular_fans,
+            featured_authors,
+            cat.books.clone(),
+        )
+    };
+
+    let uid_opt = current_user_id_opt(&state, &headers).await;
+    let (continue_reading, announcement_banner) = {
+        let store = state.store.read().await;
+        let cont = if let Some(uid) = uid_opt {
+            if let Some(latest) = store
+                .reading_activities
+                .iter()
+                .filter(|a| a.user_id == uid)
+                .max_by_key(|a| a.updated_at)
+            {
+                if let Some(book) = all_books.iter().find(|b| b.id == latest.book_id) {
+                    serde_json::json!({
+                        "book": book,
+                        "last_volume": latest.last_volume,
+                        "last_page": latest.last_page,
+                        "last_sheet": latest.last_sheet,
+                    })
+                } else {
+                    serde_json::Value::Null
+                }
+            } else {
+                serde_json::Value::Null
             }
-        }
-    }
+        } else {
+            serde_json::Value::Null
+        };
+        let banner = store
+            .runtime_settings
+            .announcement_banner
+            .clone()
+            .filter(|s| !s.trim().is_empty());
+        (cont, banner)
+    };
 
     Ok(Json(serde_json::json!({
         "stats": {
-            "total_books": state.books.len(),
-            "total_authors": state.authors.len(),
-            "total_fans": state.fans.len(),
-            "total_pages": state.pages.len(),
+            "total_books": total_books,
+            "total_authors": total_authors,
+            "total_fans": total_fans,
+            "total_pages": total_pages,
         },
+        "announcement_banner": announcement_banner,
         "continue_reading": continue_reading,
         "free_books": free_books,
         "most_read": most_read,
         "syafii_books": syafii_books,
-        "popular_fans": state.fans.iter().take(6).collect::<Vec<_>>(),
-        "featured_authors": state.authors.iter().take(6).collect::<Vec<_>>(),
+        "popular_fans": popular_fans,
+        "featured_authors": featured_authors,
     })))
 }
 
@@ -254,7 +289,8 @@ pub async fn list_books(
     let q_lower = q_trim.to_lowercase();
     let q_norm = normalize_arabic(q_trim);
 
-    let mut filtered: Vec<&Book> = state
+    let cat = state.catalog.read().await;
+    let mut filtered: Vec<Book> = cat
         .books
         .iter()
         .filter(|b| {
@@ -281,6 +317,7 @@ pub async fn list_books(
             }
             true
         })
+        .cloned()
         .collect();
 
     filtered.sort_by(|a, b| b.read_count.cmp(&a.read_count));
@@ -290,7 +327,7 @@ pub async fn list_books(
     let total_pages = total.div_ceil(per_page).max(1);
     let page = query.page.unwrap_or(1).clamp(1, total_pages);
     let start = (page - 1) * per_page;
-    let items: Vec<&Book> = filtered.into_iter().skip(start).take(per_page).collect();
+    let items: Vec<Book> = filtered.into_iter().skip(start).take(per_page).collect();
 
     Json(serde_json::json!({
         "items": items,
@@ -306,21 +343,35 @@ pub async fn get_book_detail(
     Path(slug): Path<String>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiErr> {
-    let book = state
-        .books
-        .iter()
-        .find(|b| b.slug == slug)
-        .ok_or_else(|| not_found("Kitab tidak ditemukan."))?;
-    let author = state
-        .authors
-        .iter()
-        .find(|a| a.id == book.author_id)
-        .ok_or_else(|| not_found("Pengarang tidak ditemukan."))?;
-    let fan = state
-        .fans
-        .iter()
-        .find(|f| f.id == book.fan_id)
-        .ok_or_else(|| not_found("Fan ilmu tidak ditemukan."))?;
+    let (book, author, fan, recommendations) = {
+        let cat = state.catalog.read().await;
+        let book = cat
+            .books
+            .iter()
+            .find(|b| b.slug == slug)
+            .cloned()
+            .ok_or_else(|| not_found("Kitab tidak ditemukan."))?;
+        let author = cat
+            .authors
+            .iter()
+            .find(|a| a.id == book.author_id)
+            .cloned()
+            .ok_or_else(|| not_found("Pengarang tidak ditemukan."))?;
+        let fan = cat
+            .fans
+            .iter()
+            .find(|f| f.id == book.fan_id)
+            .cloned()
+            .ok_or_else(|| not_found("Fan ilmu tidak ditemukan."))?;
+        let recommendations: Vec<Book> = cat
+            .books
+            .iter()
+            .filter(|b| b.id != book.id && b.fan_id == book.fan_id)
+            .take(4)
+            .cloned()
+            .collect();
+        (book, author, fan, recommendations)
+    };
 
     let mut is_bookmarked = false;
     if let Some(uid) = current_user_id_opt(&state, &headers).await {
@@ -330,13 +381,6 @@ pub async fn get_book_detail(
             .iter()
             .any(|c| c.user_id == uid && c.book_id == book.id);
     }
-
-    let recommendations: Vec<&Book> = state
-        .books
-        .iter()
-        .filter(|b| b.id != book.id && b.fan_id == book.fan_id)
-        .take(4)
-        .collect();
 
     Ok(Json(serde_json::json!({
         "book": book,
@@ -394,7 +438,8 @@ pub async fn list_authors(
     let q_trim = query.q.as_deref().unwrap_or("").trim().to_lowercase();
     let q_norm = normalize_arabic(query.q.as_deref().unwrap_or(""));
 
-    let mut authors: Vec<serde_json::Value> = state
+    let cat = state.catalog.read().await;
+    let mut authors: Vec<serde_json::Value> = cat
         .authors
         .iter()
         .filter(|a| {
@@ -405,7 +450,7 @@ pub async fn list_authors(
                 || (!q_norm.is_empty() && normalize_arabic(&a.name_arabic).contains(&q_norm))
         })
         .map(|a| {
-            let works: Vec<&Book> = state.books.iter().filter(|b| b.author_id == a.id).collect();
+            let works: Vec<&Book> = cat.books.iter().filter(|b| b.author_id == a.id).collect();
             let mut fan_names: Vec<&str> = works.iter().map(|b| b.fan_name.as_str()).collect();
             fan_names.sort_unstable();
             fan_names.dedup();
@@ -441,12 +486,13 @@ pub async fn get_author_detail(
     State(state): State<Arc<AppState>>,
     Path(slug): Path<String>,
 ) -> Result<impl IntoResponse, ApiErr> {
-    let author = state
+    let cat = state.catalog.read().await;
+    let author = cat
         .authors
         .iter()
         .find(|a| a.slug == slug)
         .ok_or_else(|| not_found("Pengarang tidak ditemukan."))?;
-    let books: Vec<&Book> = state
+    let books: Vec<&Book> = cat
         .books
         .iter()
         .filter(|b| b.author_id == author.id)
@@ -469,12 +515,13 @@ pub async fn list_fans(
     Query(query): Query<FansQuery>,
 ) -> impl IntoResponse {
     let q_trim = query.q.as_deref().unwrap_or("").trim().to_lowercase();
-    let mut items: Vec<serde_json::Value> = state
+    let cat = state.catalog.read().await;
+    let mut items: Vec<serde_json::Value> = cat
         .fans
         .iter()
         .filter(|f| q_trim.is_empty() || f.name.to_lowercase().contains(&q_trim))
         .map(|f| {
-            let preview_books: Vec<&Book> = state
+            let preview_books: Vec<&Book> = cat
                 .books
                 .iter()
                 .filter(|b| b.fan_id == f.id)
@@ -502,7 +549,7 @@ pub async fn list_fans(
     }
 
     Json(serde_json::json!({
-        "total_books": state.books.len(),
+        "total_books": cat.books.len(),
         "items": items,
     }))
 }
@@ -531,10 +578,12 @@ pub async fn search_ibarat(
     }
 
     let limit = query.limit.unwrap_or(8).clamp(1, 20);
-    let hits = state
-        .search
-        .search_ibarat(trimmed, query.fan.as_deref(), query.book_id.as_deref(), limit)
-        .map_err(|e| bad_req(format!("Kueri pencarian tidak valid: {e}")))?;
+    let hits = {
+        let cat = state.catalog.read().await;
+        cat.search
+            .search_ibarat(trimmed, query.fan.as_deref(), query.book_id.as_deref(), limit)
+            .map_err(|e| bad_req(format!("Kueri pencarian tidak valid: {e}")))?
+    };
 
     let results: Vec<serde_json::Value> = hits
         .into_iter()
@@ -682,13 +731,14 @@ pub async fn post_ai_message(
         if !conv_exists {
             return Err(not_found("Sesi obrolan tidak ditemukan."));
         }
-        if user.tier != "pro" {
+        let is_super_admin = user.role == "super_admin";
+        if user.tier != "pro" && !is_super_admin {
             return Err(forbidden(
                 "Fitur Tanya AI tersedia pada paket Pro AI. Seluruh kitab, pencarian ibarat, Stabilo, dan unduhan PDF tetap 100% gratis.",
             ));
         }
 
-        let daily_limit = 20;
+        let daily_limit = if is_super_admin { 500 } else { 20 };
         let u = store
             .users
             .iter_mut()
@@ -708,62 +758,74 @@ pub async fn post_ai_message(
 
     // Deteksi jika pertanyaan menyebut nama kitab tertentu (scoping otomatis)
     let q_lower = question.to_lowercase();
-    let matched_book = state.books.iter().find(|b| {
-        let latin_short = b
-            .title_latin
-            .split(" al-")
-            .next()
-            .unwrap_or(&b.title_latin)
-            .to_lowercase();
-        q_lower.contains(&b.title_latin.to_lowercase()) || q_lower.contains(&latin_short)
-    });
+    let (matched_book_title, hits, snippets, citations, summary_lines) = {
+        let cat = state.catalog.read().await;
+        let matched_book = cat.books.iter().find(|b| {
+            let latin_short = b
+                .title_latin
+                .split(" al-")
+                .next()
+                .unwrap_or(&b.title_latin)
+                .to_lowercase();
+            q_lower.contains(&b.title_latin.to_lowercase()) || q_lower.contains(&latin_short)
+        });
 
-    let scope_book_id = matched_book.map(|b| b.id.as_str());
-    let hits = state
-        .search
-        .search_rag(question, scope_book_id, 3)
-        .unwrap_or_default();
+        let scope_book_id = matched_book.map(|b| b.id.as_str());
+        let hits = cat
+            .search
+            .search_rag(question, scope_book_id, 3)
+            .unwrap_or_default();
 
-    let mut citations: Vec<AiCitation> = Vec::new();
-    let mut summary_lines: Vec<String> = Vec::new();
-    let mut snippets: Vec<RagSnippet> = Vec::new();
+        let mut citations: Vec<AiCitation> = Vec::new();
+        let mut summary_lines: Vec<String> = Vec::new();
+        let mut snippets: Vec<RagSnippet> = Vec::new();
 
-    for hit in &hits {
-        if let Some(page) = state
-            .pages
-            .iter()
-            .find(|p| p.book_id == hit.book_id && p.sheet_number == hit.sheet_number)
-        {
-            citations.push(AiCitation {
-                book_id: hit.book_id.clone(),
-                slug: hit.slug.clone(),
-                title_latin: hit.title_latin.clone(),
-                title_arabic: hit.title_arabic.clone(),
-                volume: hit.volume_number,
-                page: hit.page_number,
-                sheet: hit.sheet_number,
-                excerpt: hit.excerpt.clone(),
-            });
-            snippets.push(RagSnippet {
-                book_title: hit.title_latin.clone(),
-                volume: hit.volume_number,
-                page: hit.page_number,
-                chapter: page.chapter_title.clone(),
-                arabic_excerpt: hit.excerpt.clone(),
-                indonesian_hint: page.translation_id_cached.clone(),
-            });
-            summary_lines.push(format!(
-                "Menurut {} (Juz {}, Hlm {} — {}): {}",
-                hit.title_latin,
-                hit.volume_number,
-                hit.page_number,
-                page.chapter_title,
-                page.translation_id_cached
-            ));
+        for hit in &hits {
+            if let Some(page) = cat
+                .pages
+                .iter()
+                .find(|p| p.book_id == hit.book_id && p.sheet_number == hit.sheet_number)
+            {
+                citations.push(AiCitation {
+                    book_id: hit.book_id.clone(),
+                    slug: hit.slug.clone(),
+                    title_latin: hit.title_latin.clone(),
+                    title_arabic: hit.title_arabic.clone(),
+                    volume: hit.volume_number,
+                    page: hit.page_number,
+                    sheet: hit.sheet_number,
+                    excerpt: hit.excerpt.clone(),
+                });
+                snippets.push(RagSnippet {
+                    book_title: hit.title_latin.clone(),
+                    volume: hit.volume_number,
+                    page: hit.page_number,
+                    chapter: page.chapter_title.clone(),
+                    arabic_excerpt: hit.excerpt.clone(),
+                    indonesian_hint: page.translation_id_cached.clone(),
+                });
+                summary_lines.push(format!(
+                    "Menurut {} (Juz {}, Hlm {} — {}): {}",
+                    hit.title_latin,
+                    hit.volume_number,
+                    hit.page_number,
+                    page.chapter_title,
+                    page.translation_id_cached
+                ));
+            }
         }
-    }
+        (
+            matched_book.map(|b| b.title_latin.clone()),
+            hits,
+            snippets,
+            citations,
+            summary_lines,
+        )
+    };
+    let _ = hits;
 
-    let llm_answer = generate_rag_answer(&state.config, question, &snippets)
+    let cfg = state.effective_config().await;
+    let llm_answer = generate_rag_answer(&cfg, question, &snippets)
         .await
         .ok()
         .flatten();
@@ -773,8 +835,8 @@ pub async fn post_ai_message(
     } else if summary_lines.is_empty() {
         "Belum ditemukan nash yang cocok secara langsung di korpus kitab yang terindeks saat ini. Coba sebutkan istilah fikih atau nama kitab secara lebih spesifik.".to_string()
     } else {
-        let scope_note = matched_book
-            .map(|b| format!("Pencarian difokuskan pada kitab {}.\n\n", b.title_latin))
+        let scope_note = matched_book_title
+            .map(|title| format!("Pencarian difokuskan pada kitab {title}.\n\n"))
             .unwrap_or_default();
         format!("{}{}", scope_note, summary_lines.join("\n\n"))
     };
@@ -839,18 +901,23 @@ pub async fn get_book_sheets(
     Query(query): Query<SheetsQuery>,
 ) -> Result<impl IntoResponse, ApiErr> {
     let user = require_user(&state, &headers).await?;
-    let book = state
-        .books
-        .iter()
-        .find(|b| b.slug == slug)
-        .ok_or_else(|| not_found("Kitab tidak ditemukan."))?;
-    require_book_access(&user, book)?;
-
-    let sheets: Vec<&turats_core::models::BookPage> = state
-        .pages
-        .iter()
-        .filter(|p| p.book_id == book.id)
-        .collect();
+    let (book, sheets) = {
+        let cat = state.catalog.read().await;
+        let book = cat
+            .books
+            .iter()
+            .find(|b| b.slug == slug)
+            .cloned()
+            .ok_or_else(|| not_found("Kitab tidak ditemukan."))?;
+        require_book_access(&user, &book)?;
+        let sheets: Vec<turats_core::models::BookPage> = cat
+            .pages
+            .iter()
+            .filter(|p| p.book_id == book.id)
+            .cloned()
+            .collect();
+        (book, sheets)
+    };
 
     let store = state.store.read().await;
     let last_sheet = store
@@ -877,32 +944,39 @@ pub async fn translate_sheet(
     Path((slug, sheet)): Path<(String, i32)>,
 ) -> Result<impl IntoResponse, ApiErr> {
     let user = require_user(&state, &headers).await?;
-    let book = state
-        .books
-        .iter()
-        .find(|b| b.slug == slug)
-        .ok_or_else(|| not_found("Kitab tidak ditemukan."))?;
-    require_book_access(&user, book)?;
+    let (book, page) = {
+        let cat = state.catalog.read().await;
+        let book = cat
+            .books
+            .iter()
+            .find(|b| b.slug == slug)
+            .cloned()
+            .ok_or_else(|| not_found("Kitab tidak ditemukan."))?;
+        require_book_access(&user, &book)?;
+        let page = cat
+            .pages
+            .iter()
+            .find(|p| p.book_id == book.id && p.sheet_number == sheet)
+            .cloned()
+            .ok_or_else(|| not_found("Lembar tidak ditemukan."))?;
+        (book, page)
+    };
 
-    let page = state
-        .pages
-        .iter()
-        .find(|p| p.book_id == book.id && p.sheet_number == sheet)
-        .ok_or_else(|| not_found("Lembar tidak ditemukan."))?;
-
-    if user.tier != "pro" {
+    let is_super_admin = user.role == "super_admin";
+    if user.tier != "pro" && !is_super_admin {
         return Err(forbidden(
             "Fitur Terjemah AI tersedia pada paket Pro AI. Seluruh kitab dan pembaca tetap 100% gratis.",
         ));
     }
 
-    let limit = 200;
+    let limit = if is_super_admin { 5000 } else { 200 };
     if user.translate_quota_used >= limit {
         return Err(forbidden("Kuota terjemah AI telah mencapai batas harian Anda."));
     }
 
+    let cfg = state.effective_config().await;
     let (translation_id, source) = match translate_arabic_page(
-        &state.config,
+        &cfg,
         &book.title_latin,
         &page.content_arabic_raw,
     )
@@ -939,32 +1013,36 @@ pub async fn vocalize_sheet_harakat(
     Path((slug, sheet)): Path<(String, i32)>,
 ) -> Result<impl IntoResponse, ApiErr> {
     let user = require_user(&state, &headers).await?;
-    let book = state
-        .books
-        .iter()
-        .find(|b| b.slug == slug)
-        .ok_or_else(|| not_found("Kitab tidak ditemukan."))?;
-    require_book_access(&user, book)?;
+    let page = {
+        let cat = state.catalog.read().await;
+        let book = cat
+            .books
+            .iter()
+            .find(|b| b.slug == slug)
+            .ok_or_else(|| not_found("Kitab tidak ditemukan."))?;
+        require_book_access(&user, book)?;
+        cat.pages
+            .iter()
+            .find(|p| p.book_id == book.id && p.sheet_number == sheet)
+            .cloned()
+            .ok_or_else(|| not_found("Lembar tidak ditemukan."))?
+    };
 
-    let page = state
-        .pages
-        .iter()
-        .find(|p| p.book_id == book.id && p.sheet_number == sheet)
-        .ok_or_else(|| not_found("Lembar tidak ditemukan."))?;
-
-    if user.tier != "pro" {
+    let is_super_admin = user.role == "super_admin";
+    if user.tier != "pro" && !is_super_admin {
         return Err(forbidden(
             "Fitur Harakat AI tersedia pada paket Pro AI. Seluruh kitab dan pembaca tetap 100% gratis.",
         ));
     }
 
-    let limit = 200;
+    let limit = if is_super_admin { 5000 } else { 200 };
     if user.translate_quota_used >= limit {
         return Err(forbidden("Kuota terjemah/harakat AI telah mencapai batas harian Anda."));
     }
 
+    let cfg = state.effective_config().await;
     let (content_with_harakat, source) =
-        match vocalize_arabic_page(&state.config, &page.content_arabic_raw).await {
+        match vocalize_arabic_page(&cfg, &page.content_arabic_raw).await {
             Ok(Some(text)) => (text, "llm"),
             _ => (page.content_with_harakat_cached.clone(), "cache"),
         };
@@ -996,15 +1074,16 @@ pub async fn map_book_chapters(
     Path(slug): Path<String>,
 ) -> Result<impl IntoResponse, ApiErr> {
     let user = require_user(&state, &headers).await?;
-    if user.tier != "pro" {
+    if user.tier != "pro" && user.role != "super_admin" {
         return Err(forbidden("Pemetaan pasal otomatis tersedia untuk akun Pro."));
     }
-    let book = state
+    let cat = state.catalog.read().await;
+    let book = cat
         .books
         .iter()
         .find(|b| b.slug == slug)
         .ok_or_else(|| not_found("Kitab tidak ditemukan."))?;
-    let chapters: Vec<serde_json::Value> = state
+    let chapters: Vec<serde_json::Value> = cat
         .pages
         .iter()
         .filter(|p| p.book_id == book.id)
@@ -1031,12 +1110,23 @@ pub async fn get_book_pdf_info(
     Query(query): Query<PdfQuery>,
 ) -> Result<impl IntoResponse, ApiErr> {
     let user = require_user(&state, &headers).await?;
-    let book = state
-        .books
-        .iter()
-        .find(|b| b.slug == slug)
-        .ok_or_else(|| not_found("Kitab tidak ditemukan."))?;
-    require_book_access(&user, book)?;
+    let (book, pages) = {
+        let cat = state.catalog.read().await;
+        let book = cat
+            .books
+            .iter()
+            .find(|b| b.slug == slug)
+            .cloned()
+            .ok_or_else(|| not_found("Kitab tidak ditemukan."))?;
+        require_book_access(&user, &book)?;
+        let pages: Vec<turats_core::models::BookPage> = cat
+            .pages
+            .iter()
+            .filter(|p| p.book_id == book.id)
+            .cloned()
+            .collect();
+        (book, pages)
+    };
 
     if query.download.unwrap_or(false) {
         let mut store = state.store.write().await;
@@ -1045,12 +1135,6 @@ pub async fn get_book_pdf_info(
             state.persist_snapshot(&store);
         }
     }
-
-    let pages: Vec<&turats_core::models::BookPage> = state
-        .pages
-        .iter()
-        .filter(|p| p.book_id == book.id)
-        .collect();
 
     let (pdf_url, pdf_source) = match &state.config.r2_public_base_url {
         Some(base) => (
@@ -1077,12 +1161,23 @@ pub async fn stream_book_pdf(
     Query(query): Query<PdfQuery>,
 ) -> Result<Response, ApiErr> {
     let user = require_user(&state, &headers).await?;
-    let book = state
-        .books
-        .iter()
-        .find(|b| b.slug == slug)
-        .ok_or_else(|| not_found("Kitab tidak ditemukan."))?;
-    require_book_access(&user, book)?;
+    let (book, pages) = {
+        let cat = state.catalog.read().await;
+        let book = cat
+            .books
+            .iter()
+            .find(|b| b.slug == slug)
+            .cloned()
+            .ok_or_else(|| not_found("Kitab tidak ditemukan."))?;
+        require_book_access(&user, &book)?;
+        let pages: Vec<turats_core::models::BookPage> = cat
+            .pages
+            .iter()
+            .filter(|p| p.book_id == book.id)
+            .cloned()
+            .collect();
+        (book, pages)
+    };
 
     let is_download = query.download.unwrap_or(false);
     if is_download {
@@ -1098,12 +1193,8 @@ pub async fn stream_book_pdf(
         return Ok(Redirect::temporary(&target).into_response());
     }
 
-    let pages: Vec<&turats_core::models::BookPage> = state
-        .pages
-        .iter()
-        .filter(|p| p.book_id == book.id)
-        .collect();
-    let pdf_bytes = crate::pdf::generate_book_pdf(book, &pages);
+    let page_refs: Vec<&turats_core::models::BookPage> = pages.iter().collect();
+    let pdf_bytes = crate::pdf::generate_book_pdf(&book, &page_refs);
     let disp = if is_download {
         format!("attachment; filename=\"{}.pdf\"", book.slug)
     } else {
@@ -1138,18 +1229,21 @@ pub async fn list_highlights(
     Query(query): Query<HighlightsQuery>,
 ) -> Result<impl IntoResponse, ApiErr> {
     let user = require_user(&state, &headers).await?;
-    let book = state
-        .books
-        .iter()
-        .find(|b| b.slug == slug)
-        .ok_or_else(|| not_found("Kitab tidak ditemukan."))?;
+    let book_id = {
+        let cat = state.catalog.read().await;
+        cat.books
+            .iter()
+            .find(|b| b.slug == slug)
+            .map(|b| b.id.clone())
+            .ok_or_else(|| not_found("Kitab tidak ditemukan."))?
+    };
     let store = state.store.read().await;
     let items: Vec<&BookHighlight> = store
         .highlights
         .iter()
         .filter(|h| {
             h.user_id == user.id
-                && h.book_id == book.id
+                && h.book_id == book_id
                 && query
                     .mode
                     .as_deref()
@@ -1176,12 +1270,16 @@ pub async fn create_highlight(
     Json(input): Json<CreateHighlightInput>,
 ) -> Result<impl IntoResponse, ApiErr> {
     let user = require_user(&state, &headers).await?;
-    let book = state
-        .books
-        .iter()
-        .find(|b| b.slug == slug)
-        .ok_or_else(|| not_found("Kitab tidak ditemukan."))?;
-    require_book_access(&user, book)?;
+    let book_id = {
+        let cat = state.catalog.read().await;
+        let book = cat
+            .books
+            .iter()
+            .find(|b| b.slug == slug)
+            .ok_or_else(|| not_found("Kitab tidak ditemukan."))?;
+        require_book_access(&user, book)?;
+        book.id.clone()
+    };
 
     if !matches!(input.reader_mode.as_str(), "text" | "pdf_makna") {
         return Err(bad_req("Mode reader Stabilo tidak valid."));
@@ -1196,7 +1294,7 @@ pub async fn create_highlight(
     let hl = BookHighlight {
         id: Uuid::new_v4(),
         user_id: user.id,
-        book_id: book.id.clone(),
+        book_id,
         reader_mode: input.reader_mode,
         page_or_sheet_number: input.page_or_sheet_number.max(1),
         color: input.color,
@@ -1234,13 +1332,17 @@ pub async fn list_collections(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiErr> {
     let user = require_user(&state, &headers).await?;
+    let books = {
+        let cat = state.catalog.read().await;
+        cat.books.clone()
+    };
     let store = state.store.read().await;
     let items: Vec<serde_json::Value> = store
         .collections
         .iter()
         .filter(|c| c.user_id == user.id)
         .filter_map(|c| {
-            state.books.iter().find(|b| b.id == c.book_id).map(|book| {
+            books.iter().find(|b| b.id == c.book_id).map(|book| {
                 serde_json::json!({
                     "collection": c,
                     "book": book,
@@ -1264,7 +1366,10 @@ pub async fn save_to_collection(
     body: Option<Json<SaveCollectionBody>>,
 ) -> Result<impl IntoResponse, ApiErr> {
     let user = require_user(&state, &headers).await?;
-    let book_exists = state.books.iter().any(|b| b.id == book_id);
+    let book_exists = {
+        let cat = state.catalog.read().await;
+        cat.books.iter().any(|b| b.id == book_id)
+    };
     if !book_exists {
         return Err(not_found("Kitab tidak ditemukan."));
     }
@@ -1324,7 +1429,11 @@ pub async fn reading_heartbeat(
     Json(input): Json<HeartbeatInput>,
 ) -> Result<impl IntoResponse, ApiErr> {
     let user = require_user(&state, &headers).await?;
-    if !state.books.iter().any(|b| b.id == input.book_id) {
+    let book_exists = {
+        let cat = state.catalog.read().await;
+        cat.books.iter().any(|b| b.id == input.book_id)
+    };
+    if !book_exists {
         return Err(not_found("Kitab tidak ditemukan."));
     }
     let today = local_jakarta_date();
@@ -1439,6 +1548,7 @@ pub async fn register(
         password_hash,
         google_id: None,
         locale: "id".to_string(),
+        role: "user".to_string(),
         tier: "free".to_string(),
         pro_activated_at: None,
         ai_daily_used: 0,
@@ -1761,6 +1871,7 @@ pub async fn google_oauth_callback(
             password_hash: String::new(),
             google_id: Some(info.sub),
             locale: "id".to_string(),
+            role: "user".to_string(),
             tier: "free".to_string(),
             pro_activated_at: None,
             ai_daily_used: 0,
@@ -2059,6 +2170,7 @@ pub async fn checkout_pro(
         .idempotency_key
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
+    let cfg = state.effective_config().await;
     let mut store = state.store.write().await;
     if let Some(existing) = store.orders.iter().find(|o| o.idempotency_key == idem).cloned() {
         let updated_user = store
@@ -2073,7 +2185,7 @@ pub async fn checkout_pro(
     }
 
     let now = Utc::now();
-    let is_sandbox = state.config.payment_provider == "sandbox";
+    let is_sandbox = cfg.payment_provider == "sandbox";
     let order = OrderPayment {
         id: Uuid::new_v4(),
         user_id: user.id,

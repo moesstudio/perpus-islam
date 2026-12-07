@@ -1,3 +1,4 @@
+mod admin;
 mod config;
 mod db;
 mod handlers;
@@ -11,7 +12,7 @@ use std::sync::Arc;
 
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::Method;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::Router;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
@@ -117,6 +118,53 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/webhooks/payment", post(handlers::payment_webhook))
         .route("/api/v1/help/faq", get(handlers::list_help_faq))
         .route("/api/v1/help/ask", post(handlers::ask_help_assistant))
+        .route("/api/v1/admin/overview", get(admin::admin_overview))
+        .route("/api/v1/admin/users", get(admin::admin_list_users))
+        .route(
+            "/api/v1/admin/users/{id}",
+            patch(admin::admin_update_user).delete(admin::admin_delete_user),
+        )
+        .route(
+            "/api/v1/admin/users/{id}/revoke-sessions",
+            post(admin::admin_revoke_user_sessions),
+        )
+        .route(
+            "/api/v1/admin/books",
+            get(admin::admin_list_books).post(admin::admin_create_book),
+        )
+        .route(
+            "/api/v1/admin/books/import-json",
+            post(admin::admin_import_books_json),
+        )
+        .route(
+            "/api/v1/admin/books/{id}",
+            patch(admin::admin_update_book).delete(admin::admin_delete_book),
+        )
+        .route(
+            "/api/v1/admin/books/{id}/pages",
+            get(admin::admin_list_book_pages).post(admin::admin_create_book_page),
+        )
+        .route(
+            "/api/v1/admin/books/{book_id}/pages/{page_id}",
+            delete(admin::admin_delete_book_page),
+        )
+        .route("/api/v1/admin/orders", get(admin::admin_list_orders))
+        .route(
+            "/api/v1/admin/orders/{id}/mark-paid",
+            post(admin::admin_mark_order_paid),
+        )
+        .route(
+            "/api/v1/admin/book-requests",
+            get(admin::admin_list_book_requests),
+        )
+        .route(
+            "/api/v1/admin/book-requests/{id}",
+            patch(admin::admin_update_book_request),
+        )
+        .route(
+            "/api/v1/admin/settings",
+            get(admin::admin_get_settings).put(admin::admin_update_settings),
+        )
         .layer(cors)
         .with_state(state);
 
@@ -611,5 +659,133 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn super_admin_bootstrap_rbac_and_catalog_reindex_work() {
+        let mut cfg = AppConfig::for_tests();
+        cfg.super_admin_email = "boss@moestech.my.id".to_string();
+        cfg.super_admin_password = Some("SuperStrongPass123!".to_string());
+        let state = AppState::initialize(cfg, None).expect("state init");
+        let app = build_router(state);
+
+        // 1. Guest & regular user blocked from admin endpoints (401 / 403)
+        let (st, _) = json_call(&app, "GET", "/api/v1/admin/overview", None, None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        let (st, reg) = json_call(
+            &app,
+            "POST",
+            "/api/v1/auth/register",
+            Some(serde_json::json!({"name":"Normal User","email":"normal@test.id","password":"password123"})),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        assert_eq!(reg["user"]["role"], "user");
+        let user_token = reg["token"].as_str().expect("user token");
+        let normal_user_id = reg["user"]["id"].as_str().expect("uid");
+
+        let (st, _) = json_call(&app, "GET", "/api/v1/admin/overview", None, Some(user_token)).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _) = json_call(&app, "GET", "/api/v1/admin/users", None, Some(user_token)).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // 2. Super Admin login succeeds with role == super_admin and tier == pro
+        let (st, admin_login) = json_call(
+            &app,
+            "POST",
+            "/api/v1/auth/login",
+            Some(serde_json::json!({"email":"boss@moestech.my.id","password":"SuperStrongPass123!"})),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(admin_login["user"]["role"], "super_admin");
+        assert_eq!(admin_login["user"]["tier"], "pro");
+        let admin_token = admin_login["token"].as_str().expect("admin token");
+        let admin_id = admin_login["user"]["id"].as_str().expect("admin id");
+
+        // 3. Super Admin cannot delete or demote self
+        let (st, _) = json_call(&app, "DELETE", &format!("/api/v1/admin/users/{admin_id}"), None, Some(admin_token)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, _) = json_call(
+            &app,
+            "PATCH",
+            &format!("/api/v1/admin/users/{admin_id}"),
+            Some(serde_json::json!({"role":"user"})),
+            Some(admin_token),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // 4. Upgrade normal user to Pro AI and verify
+        let (st, patched) = json_call(
+            &app,
+            "PATCH",
+            &format!("/api/v1/admin/users/{normal_user_id}"),
+            Some(serde_json::json!({"tier":"pro"})),
+            Some(admin_token),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(patched["user"]["tier"], "pro");
+
+        // 5. Create new book + Arabic page and verify Tantivy search finds it immediately
+        let (st, created_book) = json_call(
+            &app,
+            "POST",
+            "/api/v1/admin/books",
+            Some(serde_json::json!({
+                "title_latin": "Safinatun Najah",
+                "title_arabic": "سفينة النجاة",
+                "author_name": "Syekh Salim bin Sumair",
+                "fan_name": "Fiqih",
+                "mazhab": "syafii",
+                "initial_pages": [{
+                    "sheet_number": 1,
+                    "chapter_title": "أركان الإسلام",
+                    "content_arabic_raw": "أركان الإسلام خمسة شهادة أن لا إله إلا الله وأن محمدا رسول الله وإقام الصلاة وإيتاء الزكاة",
+                    "translation_id_cached": "Rukun Islam ada lima..."
+                }]
+            })),
+            Some(admin_token),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let new_book_id = created_book["book"]["id"].as_str().expect("book id");
+
+        let (st, search_res) = json_call(
+            &app,
+            "GET",
+            &format!("/api/v1/search/ibarat?q={}&book_id={new_book_id}", "%D8%A3%D8%B1%D9%83%D8%A7%D9%86%20%D8%A7%D9%84%D8%A5%D8%B3%D9%84%D8%A7%D9%85"),
+            None,
+            Some(admin_token),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(search_res["total_matches"].as_u64().unwrap_or(0) >= 1);
+
+        // 6. Runtime settings mask secrets and never expose raw API key
+        let (st, settings_res) = json_call(
+            &app,
+            "PUT",
+            "/api/v1/admin/settings",
+            Some(serde_json::json!({
+                "gemini_api_key": "AIzaSyTestSecretKey9876",
+                "announcement_banner": "Korpus Safinatun Najah baru saja ditambahkan!"
+            })),
+            Some(admin_token),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(settings_res["gemini_api_key_configured"], true);
+        assert_eq!(settings_res["gemini_api_key_masked"], "AIza...9876");
+        assert!(!serde_json::to_string(&settings_res).unwrap().contains("AIzaSyTestSecretKey9876"));
+
+        // 7. Delete created test book cleanly
+        let (st, del_book) = json_call(&app, "DELETE", &format!("/api/v1/admin/books/{new_book_id}"), None, Some(admin_token)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(del_book["deleted"], true);
     }
 }
