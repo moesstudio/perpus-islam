@@ -81,7 +81,7 @@ pub async fn admin_overview(
             cat.books.len(),
             cat.authors.len(),
             cat.fans.len(),
-            cat.pages.len(),
+            cat.total_pages_count,
         )
     };
 
@@ -348,6 +348,8 @@ pub struct AdminCreateBookInput {
     pub cover_palette: Option<String>,
     pub total_volumes: Option<i32>,
     pub total_pages: Option<i32>,
+    pub is_featured: Option<bool>,
+    pub read_count: Option<u64>,
     #[serde(default)]
     pub initial_pages: Vec<AdminCreatePageInput>,
 }
@@ -355,7 +357,8 @@ pub struct AdminCreateBookInput {
 fn upsert_book_into_catalog(
     cat: &mut crate::state::CatalogStore,
     input: AdminCreateBookInput,
-) -> Result<Book, ApiErr> {
+    store_pages_in_ram: bool,
+) -> Result<(Book, Vec<BookPage>, Author, Fan), ApiErr> {
     let title_latin = input.title_latin.trim();
     let title_arabic = input.title_arabic.trim();
     let author_name = input.author_name.trim();
@@ -408,12 +411,12 @@ fn upsert_book_into_catalog(
         slug,
         title_latin: title_latin.to_string(),
         title_arabic: title_arabic.to_string(),
-        author_id: author.id,
-        author_slug: author.slug,
-        author_name: author.name_latin,
-        fan_id: fan.id,
-        fan_slug: fan.slug,
-        fan_name: fan.name,
+        author_id: author.id.clone(),
+        author_slug: author.slug.clone(),
+        author_name: author.name_latin.clone(),
+        fan_id: fan.id.clone(),
+        fan_slug: fan.slug.clone(),
+        fan_name: fan.name.clone(),
         mazhab,
         format_type: format_type.clone(),
         has_digital_text: initial_count > 0 || format_type == "teks",
@@ -443,11 +446,12 @@ fn upsert_book_into_catalog(
             .cover_palette
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "emerald".to_string()),
-        read_count: 1,
-        is_featured: false,
+        read_count: input.read_count.unwrap_or(1),
+        is_featured: input.is_featured.unwrap_or(false),
     };
     cat.books.push(book.clone());
 
+    let mut created_pages = Vec::new();
     for (idx, p) in input.initial_pages.into_iter().enumerate() {
         let raw = p.content_arabic_raw.trim().to_string();
         if raw.is_empty() {
@@ -456,13 +460,14 @@ fn upsert_book_into_catalog(
         let sheet = p.sheet_number.unwrap_or((idx + 1) as i32).max(1);
         let harakat = p
             .content_with_harakat_cached
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| raw.clone());
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default();
         let tr = p
             .translation_id_cached
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "Terjemahan ringkas belum ditambahkan pengelola.".to_string());
-        cat.pages.push(BookPage {
+        let page = BookPage {
             id: format!("{book_id}-s{sheet}-{}", &Uuid::new_v4().to_string()[..4]),
             book_id: book_id.clone(),
             volume_number: p.volume_number.unwrap_or(1).max(1),
@@ -478,10 +483,14 @@ fn upsert_book_into_catalog(
             has_harakat: true,
             content_with_harakat_cached: harakat,
             translation_id_cached: tr,
-        });
+        };
+        if store_pages_in_ram {
+            cat.pages.push(page.clone());
+        }
+        created_pages.push(page);
     }
 
-    Ok(book)
+    Ok((book, created_pages, author, fan))
 }
 
 fn resolve_or_create_author(
@@ -543,21 +552,39 @@ pub async fn admin_create_book(
     Json(input): Json<AdminCreateBookInput>,
 ) -> Result<impl IntoResponse, ApiErr> {
     let _admin = require_super_admin(&state, &headers).await?;
-    let book_id = {
+    let is_pg = state.db_pool.is_some();
+    let (book, pages, author, fan) = {
         let mut cat = state.catalog.write().await;
-        upsert_book_into_catalog(&mut cat, input)?.id
+        upsert_book_into_catalog(&mut cat, input, !is_pg)?
     };
+    if let Some(pool) = &state.db_pool {
+        crate::db::upsert_fan_pg(pool, &fan)
+            .await
+            .map_err(|e| bad_req(format!("Gagal menyimpan fan: {e}")))?;
+        crate::db::upsert_author_pg(pool, &author)
+            .await
+            .map_err(|e| bad_req(format!("Gagal menyimpan pengarang: {e}")))?;
+        crate::db::upsert_book_pg(pool, &book)
+            .await
+            .map_err(|e| bad_req(format!("Gagal menyimpan kitab: {e}")))?;
+        for pg in &pages {
+            crate::db::insert_page_pg(pool, pg)
+                .await
+                .map_err(|e| bad_req(format!("Gagal menyimpan lembar: {e}")))?;
+        }
+    }
     state
         .rebuild_catalog_index_and_persist()
         .await
         .map_err(|e| bad_req(format!("Gagal memperbarui indeks kitab: {e}")))?;
 
-    let book = {
+    let book_id = book.id;
+    let saved = {
         let cat = state.catalog.read().await;
         cat.books.iter().find(|b| b.id == book_id).cloned()
     };
 
-    Ok((StatusCode::CREATED, Json(serde_json::json!({ "book": book }))))
+    Ok((StatusCode::CREATED, Json(serde_json::json!({ "book": saved }))))
 }
 
 #[derive(Debug, Deserialize)]
@@ -578,7 +605,7 @@ pub async fn admin_update_book(
     Json(input): Json<AdminUpdateBookInput>,
 ) -> Result<impl IntoResponse, ApiErr> {
     let _admin = require_super_admin(&state, &headers).await?;
-    {
+    let updated_book = {
         let mut cat = state.catalog.write().await;
         let book = cat
             .books
@@ -612,6 +639,13 @@ pub async fn admin_update_book(
         if let Some(f) = input.is_featured {
             book.is_featured = f;
         }
+        book.clone()
+    };
+
+    if let Some(pool) = &state.db_pool {
+        crate::db::upsert_book_pg(pool, &updated_book)
+            .await
+            .map_err(|e| bad_req(format!("Gagal menyimpan perubahan kitab: {e}")))?;
     }
 
     state
@@ -623,7 +657,7 @@ pub async fn admin_update_book(
         let cat = state.catalog.read().await;
         cat.books
             .iter()
-            .find(|b| b.id == book_id || b.slug == book_id)
+            .find(|b| b.id == updated_book.id)
             .cloned()
     };
 
@@ -636,7 +670,7 @@ pub async fn admin_delete_book(
     Path(book_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiErr> {
     let _admin = require_super_admin(&state, &headers).await?;
-    {
+    let resolved_id = {
         let mut cat = state.catalog.write().await;
         let resolved_id = cat
             .books
@@ -646,6 +680,13 @@ pub async fn admin_delete_book(
             .ok_or_else(|| not_found("Kitab tidak ditemukan."))?;
         cat.books.retain(|b| b.id != resolved_id);
         cat.pages.retain(|p| p.book_id != resolved_id);
+        resolved_id
+    };
+
+    if let Some(pool) = &state.db_pool {
+        crate::db::delete_book_pg(pool, &resolved_id)
+            .await
+            .map_err(|e| bad_req(format!("Gagal menghapus kitab di PostgreSQL: {e}")))?;
     }
 
     state
@@ -662,20 +703,31 @@ pub async fn admin_list_book_pages(
     Path(book_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiErr> {
     let _admin = require_super_admin(&state, &headers).await?;
-    let cat = state.catalog.read().await;
-    let book = cat
-        .books
-        .iter()
-        .find(|b| b.id == book_id || b.slug == book_id)
-        .cloned()
-        .ok_or_else(|| not_found("Kitab tidak ditemukan."))?;
-    let mut pages: Vec<BookPage> = cat
-        .pages
-        .iter()
-        .filter(|p| p.book_id == book.id)
-        .cloned()
-        .collect();
-    pages.sort_by_key(|p| p.sheet_number);
+    let book = {
+        let cat = state.catalog.read().await;
+        cat.books
+            .iter()
+            .find(|b| b.id == book_id || b.slug == book_id)
+            .cloned()
+            .ok_or_else(|| not_found("Kitab tidak ditemukan."))?
+    };
+
+    let pages = if let Some(pool) = &state.db_pool {
+        let (pages, _) = crate::db::fetch_book_pages_window(pool, &book.id, 1, 100)
+            .await
+            .map_err(|e| bad_req(format!("Gagal membaca lembaran: {e}")))?;
+        pages
+    } else {
+        let cat = state.catalog.read().await;
+        let mut pages: Vec<BookPage> = cat
+            .pages
+            .iter()
+            .filter(|p| p.book_id == book.id)
+            .cloned()
+            .collect();
+        pages.sort_by_key(|p| p.sheet_number);
+        pages
+    };
 
     Ok(Json(serde_json::json!({
         "book": book,
@@ -695,58 +747,178 @@ pub async fn admin_create_book_page(
         return Err(bad_req("Teks Arab lembar kitab tidak boleh kosong."));
     }
 
-    let created_page = {
-        let mut cat = state.catalog.write().await;
-        let resolved_id = cat
+    let (resolved_id, current_sheets) = {
+        let cat = state.catalog.read().await;
+        let book = cat
             .books
             .iter()
             .find(|b| b.id == book_id || b.slug == book_id)
-            .map(|b| b.id.clone())
             .ok_or_else(|| not_found("Kitab tidak ditemukan."))?;
-        let next_sheet = cat
+        let ram_max = cat
             .pages
             .iter()
-            .filter(|p| p.book_id == resolved_id)
+            .filter(|p| p.book_id == book.id)
             .map(|p| p.sheet_number)
             .max()
-            .unwrap_or(0)
-            + 1;
-        let sheet = input.sheet_number.unwrap_or(next_sheet).max(1);
-        let harakat = input
-            .content_with_harakat_cached
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| raw.clone());
-        let tr = input
-            .translation_id_cached
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "Terjemahan ringkas belum ditambahkan pengelola.".to_string());
-        let page = BookPage {
-            id: format!("{resolved_id}-s{sheet}-{}", &Uuid::new_v4().to_string()[..4]),
-            book_id: resolved_id,
-            volume_number: input.volume_number.unwrap_or(1).max(1),
-            page_number: input.page_number.unwrap_or(sheet).max(1),
-            sheet_number: sheet,
-            chapter_title: if input.chapter_title.trim().is_empty() {
-                format!("Pasal {sheet}")
-            } else {
-                input.chapter_title.trim().to_string()
-            },
-            content_arabic_normalized: normalize_arabic(&raw),
-            content_arabic_raw: raw,
-            has_harakat: true,
-            content_with_harakat_cached: harakat,
-            translation_id_cached: tr,
-        };
-        cat.pages.push(page.clone());
-        page
+            .unwrap_or(0);
+        (book.id.clone(), book.total_digital_sheets.max(ram_max))
     };
+
+    let sheet = input.sheet_number.unwrap_or(current_sheets + 1).max(1);
+    let harakat = input
+        .content_with_harakat_cached
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default();
+    let tr = input
+        .translation_id_cached
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Terjemahan ringkas belum ditambahkan pengelola.".to_string());
+    let page = BookPage {
+        id: format!("{resolved_id}-s{sheet}-{}", &Uuid::new_v4().to_string()[..4]),
+        book_id: resolved_id.clone(),
+        volume_number: input.volume_number.unwrap_or(1).max(1),
+        page_number: input.page_number.unwrap_or(sheet).max(1),
+        sheet_number: sheet,
+        chapter_title: if input.chapter_title.trim().is_empty() {
+            format!("Pasal {sheet}")
+        } else {
+            input.chapter_title.trim().to_string()
+        },
+        content_arabic_normalized: normalize_arabic(&raw),
+        content_arabic_raw: raw,
+        has_harakat: true,
+        content_with_harakat_cached: harakat,
+        translation_id_cached: tr,
+    };
+
+    if let Some(pool) = &state.db_pool {
+        crate::db::insert_page_pg(pool, &page)
+            .await
+            .map_err(|e| bad_req(format!("Gagal menyimpan lembar di PostgreSQL: {e}")))?;
+    } else {
+        let mut cat = state.catalog.write().await;
+        cat.pages.push(page.clone());
+    }
 
     state
         .rebuild_catalog_index_and_persist()
         .await
         .map_err(|e| bad_req(format!("Gagal mengindeks lembar kitab: {e}")))?;
 
-    Ok((StatusCode::CREATED, Json(serde_json::json!({ "page": created_page }))))
+    Ok((StatusCode::CREATED, Json(serde_json::json!({ "page": page }))))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AdminBulkPagesInput {
+    pub pages: Vec<AdminCreatePageInput>,
+    #[serde(default = "default_true")]
+    pub recompute: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub async fn admin_create_book_pages_bulk(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(book_id): Path<String>,
+    Json(input): Json<AdminBulkPagesInput>,
+) -> Result<impl IntoResponse, ApiErr> {
+    let _admin = require_super_admin(&state, &headers).await?;
+    if input.pages.is_empty() {
+        return Err(bad_req("Daftar lembar pada payload bulk tidak boleh kosong."));
+    }
+
+    let (resolved_id, base_sheet) = {
+        let cat = state.catalog.read().await;
+        let book = cat
+            .books
+            .iter()
+            .find(|b| b.id == book_id || b.slug == book_id)
+            .ok_or_else(|| not_found("Kitab tidak ditemukan."))?;
+        let ram_max = cat
+            .pages
+            .iter()
+            .filter(|p| p.book_id == book.id)
+            .map(|p| p.sheet_number)
+            .max()
+            .unwrap_or(0);
+        (book.id.clone(), book.total_digital_sheets.max(ram_max))
+    };
+
+    let mut pages_to_save = Vec::with_capacity(input.pages.len());
+    for (idx, item) in input.pages.into_iter().enumerate() {
+        let raw = item.content_arabic_raw.trim().to_string();
+        if raw.is_empty() {
+            continue;
+        }
+        let sheet = item
+            .sheet_number
+            .unwrap_or(base_sheet + (idx as i32) + 1)
+            .max(1);
+        let harakat = item
+            .content_with_harakat_cached
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default();
+        let tr = item
+            .translation_id_cached
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Terjemahan ringkas belum ditambahkan pengelola.".to_string());
+        pages_to_save.push(BookPage {
+            id: format!("{resolved_id}-s{sheet}"),
+            book_id: resolved_id.clone(),
+            volume_number: item.volume_number.unwrap_or(1).max(1),
+            page_number: item.page_number.unwrap_or(sheet).max(1),
+            sheet_number: sheet,
+            chapter_title: if item.chapter_title.trim().is_empty() {
+                format!("Pasal {sheet}")
+            } else {
+                item.chapter_title.trim().to_string()
+            },
+            content_arabic_normalized: normalize_arabic(&raw),
+            content_arabic_raw: raw,
+            has_harakat: true,
+            content_with_harakat_cached: harakat,
+            translation_id_cached: tr,
+        });
+    }
+
+    if pages_to_save.is_empty() {
+        return Err(bad_req("Tidak ada lembar valid dengan teks Arab."));
+    }
+
+    let inserted = if let Some(pool) = &state.db_pool {
+        crate::db::insert_pages_batch_pg(pool, &pages_to_save)
+            .await
+            .map_err(|e| bad_req(format!("Gagal menyimpan batch lembar di PostgreSQL: {e}")))?
+    } else {
+        let mut cat = state.catalog.write().await;
+        for pg in &pages_to_save {
+            cat.pages
+                .retain(|existing| !(existing.book_id == pg.book_id && existing.sheet_number == pg.sheet_number));
+            cat.pages.push(pg.clone());
+        }
+        pages_to_save.len()
+    };
+
+    if input.recompute {
+        state
+            .rebuild_catalog_index_and_persist()
+            .await
+            .map_err(|e| bad_req(format!("Gagal memperbarui indeks katalog: {e}")))?;
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "inserted": inserted,
+            "book_id": resolved_id,
+        })),
+    ))
 }
 
 pub async fn admin_delete_book_page(
@@ -755,14 +927,24 @@ pub async fn admin_delete_book_page(
     Path((book_id, page_id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, ApiErr> {
     let _admin = require_super_admin(&state, &headers).await?;
-    {
-        let mut cat = state.catalog.write().await;
-        let resolved_id = cat
-            .books
+    let resolved_id = {
+        let cat = state.catalog.read().await;
+        cat.books
             .iter()
             .find(|b| b.id == book_id || b.slug == book_id)
             .map(|b| b.id.clone())
-            .ok_or_else(|| not_found("Kitab tidak ditemukan."))?;
+            .ok_or_else(|| not_found("Kitab tidak ditemukan."))?
+    };
+
+    if let Some(pool) = &state.db_pool {
+        let deleted = crate::db::delete_page_pg(pool, &resolved_id, &page_id)
+            .await
+            .map_err(|e| bad_req(format!("Gagal menghapus lembar: {e}")))?;
+        if !deleted {
+            return Err(not_found("Lembar kitab tidak ditemukan."));
+        }
+    } else {
+        let mut cat = state.catalog.write().await;
         let before = cat.pages.len();
         cat.pages
             .retain(|p| !(p.book_id == resolved_id && p.id == page_id));
@@ -793,12 +975,36 @@ pub async fn admin_import_books_json(
     if input.books.is_empty() {
         return Err(bad_req("Daftar kitab pada JSON tidak boleh kosong."));
     }
+    let is_pg = state.db_pool.is_some();
     let mut imported_ids = Vec::with_capacity(input.books.len());
+    let mut pg_batches = Vec::with_capacity(input.books.len());
     {
         let mut cat = state.catalog.write().await;
         for item in input.books {
-            let book = upsert_book_into_catalog(&mut cat, item)?;
-            imported_ids.push(book.slug);
+            let (book, pages, author, fan) = upsert_book_into_catalog(&mut cat, item, !is_pg)?;
+            imported_ids.push(book.slug.clone());
+            if is_pg {
+                pg_batches.push((book, pages, author, fan));
+            }
+        }
+    }
+
+    if let Some(pool) = &state.db_pool {
+        for (book, pages, author, fan) in pg_batches {
+            crate::db::upsert_fan_pg(pool, &fan)
+                .await
+                .map_err(|e| bad_req(format!("Gagal impor fan: {e}")))?;
+            crate::db::upsert_author_pg(pool, &author)
+                .await
+                .map_err(|e| bad_req(format!("Gagal impor pengarang: {e}")))?;
+            crate::db::upsert_book_pg(pool, &book)
+                .await
+                .map_err(|e| bad_req(format!("Gagal impor kitab: {e}")))?;
+            for pg in &pages {
+                crate::db::insert_page_pg(pool, pg)
+                    .await
+                    .map_err(|e| bad_req(format!("Gagal impor lembar: {e}")))?;
+            }
         }
     }
 

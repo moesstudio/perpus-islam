@@ -88,6 +88,7 @@ pub struct CatalogStore {
     pub authors: Vec<Author>,
     pub books: Vec<Book>,
     pub pages: Vec<BookPage>,
+    pub total_pages_count: usize,
     pub search: Arc<TuratsSearchIndex>,
 }
 
@@ -129,27 +130,53 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn initialize(config: AppConfig, db_pool: Option<PgPool>) -> anyhow::Result<Arc<Self>> {
+    pub async fn initialize(config: AppConfig, db_pool: Option<PgPool>) -> anyhow::Result<Arc<Self>> {
         let faqs = build_seed_faqs();
         let state_path = config.state_path.clone();
-        let mut store = match &state_path {
-            Some(path) if path.exists() => {
-                let raw = fs::read_to_string(path)?;
-                serde_json::from_str(&raw).unwrap_or_default()
+
+        let mut store = if let Some(pool) = &db_pool {
+            match crate::db::load_persisted_state(pool).await? {
+                Some(loaded) => loaded,
+                None => PersistedStore::default(),
             }
-            _ => PersistedStore::default(),
+        } else {
+            match &state_path {
+                Some(path) if path.exists() => {
+                    let raw = fs::read_to_string(path)?;
+                    serde_json::from_str(&raw).unwrap_or_default()
+                }
+                _ => PersistedStore::default(),
+            }
         };
 
-        let (fans, authors, books, pages) = match store.catalog_override.clone() {
-            Some(snap) if !snap.books.is_empty() => (snap.fans, snap.authors, snap.books, snap.pages),
-            _ => {
-                let seed = build_seed_catalog();
-                (seed.fans, seed.authors, seed.books, seed.pages)
-            }
+        let (fans, authors, books, pages, total_pages_count, search) = if let Some(pool) = &db_pool {
+            let seed = build_seed_catalog();
+            crate::db::seed_corpus_if_empty(pool, &seed).await?;
+            let (fans, authors, books, total_pages_count) =
+                crate::db::load_corpus_metadata(pool).await?;
+            let empty_search = Arc::new(TuratsSearchIndex::build_in_ram(&[], &[])?);
+            (fans, authors, books, Vec::new(), total_pages_count, empty_search)
+        } else {
+            let (fans, authors, books, pages) = match store.catalog_override.clone() {
+                Some(snap) if !snap.books.is_empty() => {
+                    (snap.fans, snap.authors, snap.books, snap.pages)
+                }
+                _ => {
+                    let seed = build_seed_catalog();
+                    (seed.fans, seed.authors, seed.books, seed.pages)
+                }
+            };
+            let total_pages_count = pages.len();
+            let search = Arc::new(TuratsSearchIndex::build_in_ram(&books, &pages)?);
+            (fans, authors, books, pages, total_pages_count, search)
         };
-        let search = Arc::new(TuratsSearchIndex::build_in_ram(&books, &pages)?);
 
         let bootstrap_changed = bootstrap_super_admin(&config, &mut store);
+        if bootstrap_changed {
+            if let Some(pool) = &db_pool {
+                let _ = crate::db::save_persisted_state(pool, &store).await;
+            }
+        }
 
         let app = Arc::new(Self {
             config,
@@ -159,6 +186,7 @@ impl AppState {
                 authors,
                 books,
                 pages,
+                total_pages_count,
                 search,
             }),
             faqs,
@@ -166,7 +194,7 @@ impl AppState {
             state_path,
         });
 
-        if bootstrap_changed {
+        if bootstrap_changed && app.db_pool.is_none() {
             if let Ok(guard) = app.store.try_read() {
                 app.persist_snapshot(&guard);
             }
@@ -200,10 +228,29 @@ impl AppState {
         cfg
     }
 
+    pub async fn refresh_pg_metadata(&self) -> anyhow::Result<()> {
+        let Some(pool) = &self.db_pool else {
+            return Ok(());
+        };
+        crate::db::recompute_counts_pg(pool).await?;
+        let (fans, authors, books, total_pages_count) =
+            crate::db::load_corpus_metadata(pool).await?;
+        let mut cat = self.catalog.write().await;
+        cat.fans = fans;
+        cat.authors = authors;
+        cat.books = books;
+        cat.total_pages_count = total_pages_count;
+        Ok(())
+    }
+
     pub async fn rebuild_catalog_index_and_persist(&self) -> anyhow::Result<()> {
+        if self.db_pool.is_some() {
+            return self.refresh_pg_metadata().await;
+        }
         let snapshot = {
             let mut cat = self.catalog.write().await;
             recompute_catalog_counts(&mut cat);
+            cat.total_pages_count = cat.pages.len();
             cat.search = Arc::new(TuratsSearchIndex::build_in_ram(&cat.books, &cat.pages)?);
             CatalogSnapshot {
                 fans: cat.fans.clone(),
@@ -220,6 +267,16 @@ impl AppState {
     }
 
     pub fn persist_snapshot(&self, snapshot: &PersistedStore) {
+        if let Some(pool) = &self.db_pool {
+            let pool = pool.clone();
+            let snap = snapshot.clone();
+            tokio::spawn(async move {
+                if let Err(err) = crate::db::save_persisted_state(&pool, &snap).await {
+                    tracing::error!("Failed saving app state to PostgreSQL: {err}");
+                }
+            });
+            return;
+        }
         let Some(path) = &self.state_path else {
             return;
         };

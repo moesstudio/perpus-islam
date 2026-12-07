@@ -213,7 +213,7 @@ pub async fn get_home(
             cat.books.len(),
             cat.authors.len(),
             cat.fans.len(),
-            cat.pages.len(),
+            cat.total_pages_count,
             popular_fans,
             featured_authors,
             cat.books.clone(),
@@ -578,7 +578,11 @@ pub async fn search_ibarat(
     }
 
     let limit = query.limit.unwrap_or(8).clamp(1, 20);
-    let hits = {
+    let hits = if let Some(pool) = &state.db_pool {
+        crate::db::search_ibarat_pg(pool, trimmed, query.fan.as_deref(), query.book_id.as_deref(), limit)
+            .await
+            .map_err(|e| bad_req(format!("Kueri pencarian tidak valid: {e}")))?
+    } else {
         let cat = state.catalog.read().await;
         cat.search
             .search_ibarat(trimmed, query.fan.as_deref(), query.book_id.as_deref(), limit)
@@ -758,9 +762,9 @@ pub async fn post_ai_message(
 
     // Deteksi jika pertanyaan menyebut nama kitab tertentu (scoping otomatis)
     let q_lower = question.to_lowercase();
-    let (matched_book_title, hits, snippets, citations, summary_lines) = {
+    let (matched_book_id, matched_book_title) = {
         let cat = state.catalog.read().await;
-        let matched_book = cat.books.iter().find(|b| {
+        let matched = cat.books.iter().find(|b| {
             let latin_short = b
                 .title_latin
                 .split(" al-")
@@ -769,11 +773,65 @@ pub async fn post_ai_message(
                 .to_lowercase();
             q_lower.contains(&b.title_latin.to_lowercase()) || q_lower.contains(&latin_short)
         });
+        (
+            matched.map(|b| b.id.clone()),
+            matched.map(|b| b.title_latin.clone()),
+        )
+    };
 
-        let scope_book_id = matched_book.map(|b| b.id.as_str());
+    let (snippets, citations, summary_lines) = if let Some(pool) = &state.db_pool {
+        let hits = crate::db::search_ibarat_pg(
+            pool,
+            question,
+            None,
+            matched_book_id.as_deref(),
+            3,
+        )
+        .await
+        .unwrap_or_default();
+
+        let mut citations: Vec<AiCitation> = Vec::new();
+        let mut summary_lines: Vec<String> = Vec::new();
+        let mut snippets: Vec<RagSnippet> = Vec::new();
+
+        for hit in &hits {
+            if let Ok(Some(page)) =
+                crate::db::fetch_book_sheet(pool, &hit.book_id, hit.sheet_number).await
+            {
+                citations.push(AiCitation {
+                    book_id: hit.book_id.clone(),
+                    slug: hit.slug.clone(),
+                    title_latin: hit.title_latin.clone(),
+                    title_arabic: hit.title_arabic.clone(),
+                    volume: hit.volume_number,
+                    page: hit.page_number,
+                    sheet: hit.sheet_number,
+                    excerpt: hit.excerpt.clone(),
+                });
+                snippets.push(RagSnippet {
+                    book_title: hit.title_latin.clone(),
+                    volume: hit.volume_number,
+                    page: hit.page_number,
+                    chapter: page.chapter_title.clone(),
+                    arabic_excerpt: hit.excerpt.clone(),
+                    indonesian_hint: page.translation_id_cached.clone(),
+                });
+                summary_lines.push(format!(
+                    "Menurut {} (Juz {}, Hlm {} — {}): {}",
+                    hit.title_latin,
+                    hit.volume_number,
+                    hit.page_number,
+                    page.chapter_title,
+                    page.translation_id_cached
+                ));
+            }
+        }
+        (snippets, citations, summary_lines)
+    } else {
+        let cat = state.catalog.read().await;
         let hits = cat
             .search
-            .search_rag(question, scope_book_id, 3)
+            .search_rag(question, matched_book_id.as_deref(), 3)
             .unwrap_or_default();
 
         let mut citations: Vec<AiCitation> = Vec::new();
@@ -814,15 +872,8 @@ pub async fn post_ai_message(
                 ));
             }
         }
-        (
-            matched_book.map(|b| b.title_latin.clone()),
-            hits,
-            snippets,
-            citations,
-            summary_lines,
-        )
+        (snippets, citations, summary_lines)
     };
-    let _ = hits;
 
     let cfg = state.effective_config().await;
     let llm_answer = generate_rag_answer(&cfg, question, &snippets)
@@ -901,7 +952,7 @@ pub async fn get_book_sheets(
     Query(query): Query<SheetsQuery>,
 ) -> Result<impl IntoResponse, ApiErr> {
     let user = require_user(&state, &headers).await?;
-    let (book, sheets) = {
+    let book = {
         let cat = state.catalog.read().await;
         let book = cat
             .books
@@ -910,31 +961,76 @@ pub async fn get_book_sheets(
             .cloned()
             .ok_or_else(|| not_found("Kitab tidak ditemukan."))?;
         require_book_access(&user, &book)?;
-        let sheets: Vec<turats_core::models::BookPage> = cat
+        book
+    };
+
+    let last_sheet = {
+        let store = state.store.read().await;
+        store
+            .reading_activities
+            .iter()
+            .filter(|a| a.user_id == user.id && a.book_id == book.id)
+            .max_by_key(|a| a.updated_at)
+            .map(|a| a.last_sheet)
+            .unwrap_or(1)
+    };
+
+    let (sheets, total_sheets, current_sheet, chapters) = if let Some(pool) = &state.db_pool {
+        let req_sheet = query.sheet.unwrap_or(last_sheet).max(1);
+        let (sheets, total) = crate::db::fetch_book_pages_window(pool, &book.id, req_sheet, 20)
+            .await
+            .map_err(|e| bad_req(format!("Gagal memuat lembaran kitab: {e}")))?;
+        let chapters_raw = crate::db::fetch_book_chapters(pool, &book.id)
+            .await
+            .unwrap_or_default();
+        let chapters: Vec<serde_json::Value> = chapters_raw
+            .into_iter()
+            .map(|(title, sheet, page)| serde_json::json!({ "title": title, "sheet": sheet, "page": page }))
+            .collect();
+        let current = req_sheet.clamp(1, total.max(1));
+        (sheets, total.max(1), current, chapters)
+    } else {
+        let cat = state.catalog.read().await;
+        let mut all_sheets: Vec<turats_core::models::BookPage> = cat
             .pages
             .iter()
             .filter(|p| p.book_id == book.id)
             .cloned()
             .collect();
-        (book, sheets)
+        all_sheets.sort_by_key(|p| p.sheet_number);
+        let total = all_sheets.len() as i32;
+        let current = query.sheet.unwrap_or(last_sheet).clamp(1, total.max(1));
+        let chapters: Vec<serde_json::Value> = all_sheets
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "title": p.chapter_title,
+                    "sheet": p.sheet_number,
+                    "page": p.page_number,
+                })
+            })
+            .collect();
+        let windowed = if all_sheets.len() > 25 {
+            let half = 10usize;
+            let pos = all_sheets
+                .iter()
+                .position(|p| p.sheet_number >= current)
+                .unwrap_or(0);
+            let max_start = all_sheets.len().saturating_sub(20);
+            let start = pos.saturating_sub(half).min(max_start);
+            all_sheets.into_iter().skip(start).take(20).collect()
+        } else {
+            all_sheets
+        };
+        (windowed, total.max(1), current, chapters)
     };
-
-    let store = state.store.read().await;
-    let last_sheet = store
-        .reading_activities
-        .iter()
-        .filter(|a| a.user_id == user.id && a.book_id == book.id)
-        .max_by_key(|a| a.updated_at)
-        .map(|a| a.last_sheet)
-        .unwrap_or(1);
-
-    let current_sheet = query.sheet.unwrap_or(last_sheet).clamp(1, sheets.len().max(1) as i32);
 
     Ok(Json(serde_json::json!({
         "book": book,
-        "total_sheets": sheets.len(),
+        "total_sheets": total_sheets,
         "current_sheet": current_sheet,
         "sheets": sheets,
+        "chapters": chapters,
     })))
 }
 
@@ -944,7 +1040,7 @@ pub async fn translate_sheet(
     Path((slug, sheet)): Path<(String, i32)>,
 ) -> Result<impl IntoResponse, ApiErr> {
     let user = require_user(&state, &headers).await?;
-    let (book, page) = {
+    let book = {
         let cat = state.catalog.read().await;
         let book = cat
             .books
@@ -953,13 +1049,20 @@ pub async fn translate_sheet(
             .cloned()
             .ok_or_else(|| not_found("Kitab tidak ditemukan."))?;
         require_book_access(&user, &book)?;
-        let page = cat
-            .pages
+        book
+    };
+    let page = if let Some(pool) = &state.db_pool {
+        crate::db::fetch_book_sheet(pool, &book.id, sheet)
+            .await
+            .map_err(|e| bad_req(format!("Gagal membaca lembar: {e}")))?
+            .ok_or_else(|| not_found("Lembar tidak ditemukan."))?
+    } else {
+        let cat = state.catalog.read().await;
+        cat.pages
             .iter()
             .find(|p| p.book_id == book.id && p.sheet_number == sheet)
             .cloned()
-            .ok_or_else(|| not_found("Lembar tidak ditemukan."))?;
-        (book, page)
+            .ok_or_else(|| not_found("Lembar tidak ditemukan."))?
     };
 
     let is_super_admin = user.role == "super_admin";
@@ -1013,7 +1116,7 @@ pub async fn vocalize_sheet_harakat(
     Path((slug, sheet)): Path<(String, i32)>,
 ) -> Result<impl IntoResponse, ApiErr> {
     let user = require_user(&state, &headers).await?;
-    let page = {
+    let book_id = {
         let cat = state.catalog.read().await;
         let book = cat
             .books
@@ -1021,9 +1124,18 @@ pub async fn vocalize_sheet_harakat(
             .find(|b| b.slug == slug)
             .ok_or_else(|| not_found("Kitab tidak ditemukan."))?;
         require_book_access(&user, book)?;
+        book.id.clone()
+    };
+    let page = if let Some(pool) = &state.db_pool {
+        crate::db::fetch_book_sheet(pool, &book_id, sheet)
+            .await
+            .map_err(|e| bad_req(format!("Gagal membaca lembar: {e}")))?
+            .ok_or_else(|| not_found("Lembar tidak ditemukan."))?
+    } else {
+        let cat = state.catalog.read().await;
         cat.pages
             .iter()
-            .find(|p| p.book_id == book.id && p.sheet_number == sheet)
+            .find(|p| p.book_id == book_id && p.sheet_number == sheet)
             .cloned()
             .ok_or_else(|| not_found("Lembar tidak ditemukan."))?
     };
@@ -1044,7 +1156,14 @@ pub async fn vocalize_sheet_harakat(
     let (content_with_harakat, source) =
         match vocalize_arabic_page(&cfg, &page.content_arabic_raw).await {
             Ok(Some(text)) => (text, "llm"),
-            _ => (page.content_with_harakat_cached.clone(), "cache"),
+            _ => (
+                if page.content_with_harakat_cached.trim().is_empty() {
+                    page.content_arabic_raw.clone()
+                } else {
+                    page.content_with_harakat_cached.clone()
+                },
+                "cache",
+            ),
         };
 
     let mut store = state.store.write().await;
@@ -1077,24 +1196,35 @@ pub async fn map_book_chapters(
     if user.tier != "pro" && user.role != "super_admin" {
         return Err(forbidden("Pemetaan pasal otomatis tersedia untuk akun Pro."));
     }
-    let cat = state.catalog.read().await;
-    let book = cat
-        .books
-        .iter()
-        .find(|b| b.slug == slug)
-        .ok_or_else(|| not_found("Kitab tidak ditemukan."))?;
-    let chapters: Vec<serde_json::Value> = cat
-        .pages
-        .iter()
-        .filter(|p| p.book_id == book.id)
-        .map(|p| {
-            serde_json::json!({
-                "title": p.chapter_title,
-                "sheet": p.sheet_number,
-                "page": p.page_number,
+    let book_id = {
+        let cat = state.catalog.read().await;
+        cat.books
+            .iter()
+            .find(|b| b.slug == slug)
+            .map(|b| b.id.clone())
+            .ok_or_else(|| not_found("Kitab tidak ditemukan."))?
+    };
+    let chapters: Vec<serde_json::Value> = if let Some(pool) = &state.db_pool {
+        crate::db::fetch_book_chapters(pool, &book_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(title, sheet, page)| serde_json::json!({ "title": title, "sheet": sheet, "page": page }))
+            .collect()
+    } else {
+        let cat = state.catalog.read().await;
+        cat.pages
+            .iter()
+            .filter(|p| p.book_id == book_id)
+            .map(|p| {
+                serde_json::json!({
+                    "title": p.chapter_title,
+                    "sheet": p.sheet_number,
+                    "page": p.page_number,
+                })
             })
-        })
-        .collect();
+            .collect()
+    };
     Ok(Json(serde_json::json!({ "chapters": chapters })))
 }
 
@@ -1110,7 +1240,7 @@ pub async fn get_book_pdf_info(
     Query(query): Query<PdfQuery>,
 ) -> Result<impl IntoResponse, ApiErr> {
     let user = require_user(&state, &headers).await?;
-    let (book, pages) = {
+    let book = {
         let cat = state.catalog.read().await;
         let book = cat
             .books
@@ -1119,13 +1249,23 @@ pub async fn get_book_pdf_info(
             .cloned()
             .ok_or_else(|| not_found("Kitab tidak ditemukan."))?;
         require_book_access(&user, &book)?;
+        book
+    };
+    let (pages, total_pages) = if let Some(pool) = &state.db_pool {
+        let (pages, total) = crate::db::fetch_book_pages_window(pool, &book.id, 1, 60)
+            .await
+            .map_err(|e| bad_req(format!("Gagal membaca halaman PDF: {e}")))?;
+        (pages, total.max(0) as usize)
+    } else {
+        let cat = state.catalog.read().await;
         let pages: Vec<turats_core::models::BookPage> = cat
             .pages
             .iter()
             .filter(|p| p.book_id == book.id)
             .cloned()
             .collect();
-        (book, pages)
+        let total = pages.len();
+        (pages, total)
     };
 
     if query.download.unwrap_or(false) {
@@ -1146,7 +1286,7 @@ pub async fn get_book_pdf_info(
 
     Ok(Json(serde_json::json!({
         "book": book,
-        "total_pages": pages.len(),
+        "total_pages": total_pages,
         "pages": pages,
         "file_size_bytes": book.file_size_bytes,
         "pdf_url": pdf_url,
@@ -1161,7 +1301,7 @@ pub async fn stream_book_pdf(
     Query(query): Query<PdfQuery>,
 ) -> Result<Response, ApiErr> {
     let user = require_user(&state, &headers).await?;
-    let (book, pages) = {
+    let book = {
         let cat = state.catalog.read().await;
         let book = cat
             .books
@@ -1170,13 +1310,20 @@ pub async fn stream_book_pdf(
             .cloned()
             .ok_or_else(|| not_found("Kitab tidak ditemukan."))?;
         require_book_access(&user, &book)?;
-        let pages: Vec<turats_core::models::BookPage> = cat
-            .pages
+        book
+    };
+    let pages = if let Some(pool) = &state.db_pool {
+        let (pages, _) = crate::db::fetch_book_pages_window(pool, &book.id, 1, 60)
+            .await
+            .map_err(|e| bad_req(format!("Gagal membuat PDF: {e}")))?;
+        pages
+    } else {
+        let cat = state.catalog.read().await;
+        cat.pages
             .iter()
             .filter(|p| p.book_id == book.id)
             .cloned()
-            .collect();
-        (book, pages)
+            .collect()
     };
 
     let is_download = query.download.unwrap_or(false);

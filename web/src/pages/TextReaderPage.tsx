@@ -23,6 +23,7 @@ export function TextReaderPage() {
   const [error, setError] = useState<string | null>(null);
   const [book, setBook] = useState<Book | null>(null);
   const [sheets, setSheets] = useState<BookPage[]>([]);
+  const [totalSheets, setTotalSheets] = useState(1);
   const [currentSheet, setCurrentSheet] = useState(Number(searchParams.get("sheet")) || 1);
   const [translations, setTranslations] = useState<Record<number, string>>({});
   const [vocalized, setVocalized] = useState<Record<number, string>>({});
@@ -33,6 +34,7 @@ export function TextReaderPage() {
   const [jumpOpen, setJumpOpen] = useState(false);
   const [tocOpen, setTocOpen] = useState(false);
   const [tocQuery, setTocQuery] = useState("");
+  const [serverChapters, setServerChapters] = useState<ChapterEntry[] | null>(null);
   const [aiChapters, setAiChapters] = useState<ChapterEntry[] | null>(null);
   const [mappingAi, setMappingAi] = useState(false);
   const [mapNotice, setMapNotice] = useState<{ kind: "ok" | "pro"; text: string } | null>(null);
@@ -56,6 +58,10 @@ export function TextReaderPage() {
       .then(([bookRes, hlRes]) => {
         setBook(bookRes.book);
         setSheets(bookRes.sheets);
+        setTotalSheets(Math.max(1, bookRes.total_sheets || bookRes.sheets.length));
+        if (bookRes.chapters && bookRes.chapters.length > 0) {
+          setServerChapters(bookRes.chapters);
+        }
         setCurrentSheet(Number(searchParams.get("sheet")) || bookRes.current_sheet);
         setHighlights(hlRes.highlights);
       })
@@ -77,10 +83,32 @@ export function TextReaderPage() {
       .catch(() => {});
   }, [book?.id, currentSheet]);
 
-  const scrollToSheet = (target: number) => {
-    setCurrentSheet(target);
-    const el = document.getElementById(`sheet-${target}`);
-    if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+  const scrollToSheet = async (target: number) => {
+    const clamped = Math.max(1, Math.min(totalSheets, target));
+    setCurrentSheet(clamped);
+    if (sheets.some((s) => s.sheet_number === clamped)) {
+      const el = document.getElementById(`sheet-${clamped}`);
+      if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+      return;
+    }
+    if (!slug) return;
+    setLoading(true);
+    try {
+      const res = await api.bookSheets(slug, clamped);
+      setBook(res.book);
+      setSheets(res.sheets);
+      setTotalSheets(Math.max(1, res.total_sheets || res.sheets.length));
+      if (res.chapters && res.chapters.length > 0) {
+        setServerChapters(res.chapters);
+      }
+      requestAnimationFrame(() => {
+        document.getElementById(`sheet-${clamped}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Gagal memuat rentang lembar kitab.");
+    } finally {
+      setLoading(false);
+    }
   };
 
   const handleTranslate = async (sheetNum: number) => {
@@ -216,6 +244,7 @@ export function TextReaderPage() {
 
   const chapterItems: ChapterEntry[] =
     aiChapters ||
+    serverChapters ||
     sheets.map((s) => ({
       title: s.chapter_title || `Pasal Lembar ${s.sheet_number}`,
       sheet: s.sheet_number,
@@ -240,7 +269,7 @@ export function TextReaderPage() {
       : "font-arabic-naskh";
 
   const fontSizeRem = (1.375 * (preferences.arabic_font_scale_pct / 100)).toFixed(3);
-  const progressPct = sheets.length > 0 ? Math.round((currentSheet / sheets.length) * 100) : 0;
+  const progressPct = totalSheets > 0 ? Math.min(100, Math.round((currentSheet / totalSheets) * 100)) : 0;
 
   return (
     <div className="min-h-dvh bg-bg text-text pb-28">
@@ -271,7 +300,7 @@ export function TextReaderPage() {
               onClick={() => setJumpOpen(true)}
               className="h-9 px-3 rounded-pill bg-surface border border-border text-xs font-bold tabular-nums"
             >
-              {currentSheet} / {sheets.length || 1}
+              {currentSheet} / {totalSheets}
             </button>
           </div>
         </header>
@@ -299,7 +328,9 @@ export function TextReaderPage() {
           sheets.map((page) => {
             const arabicText =
               vocalized[page.sheet_number] ||
-              (preferences.prefer_harakat ? page.content_with_harakat_cached : page.content_arabic_raw);
+              (preferences.prefer_harakat && page.content_with_harakat_cached
+                ? page.content_with_harakat_cached
+                : page.content_arabic_raw);
             const sentences = arabicText.split("،").filter((s) => s.trim().length > 0);
 
             return (
@@ -379,6 +410,30 @@ export function TextReaderPage() {
               </article>
             );
           })}
+
+        {!loading && totalSheets > sheets.length && sheets.length > 0 && (
+          <div className="flex items-center justify-between gap-3 pt-2">
+            <button
+              type="button"
+              disabled={sheets[0].sheet_number <= 1}
+              onClick={() => scrollToSheet(Math.max(1, sheets[0].sheet_number - 10))}
+              className="h-10 px-4 rounded-pill bg-surface border border-border-input text-xs font-semibold text-text disabled:opacity-40 hover:bg-surface-subtle"
+            >
+              ← Lembar sebelumnya
+            </button>
+            <span className="text-xs text-muted tabular-nums">
+              Menampilkan lembar {sheets[0].sheet_number}–{sheets[sheets.length - 1].sheet_number} dari {totalSheets}
+            </span>
+            <button
+              type="button"
+              disabled={sheets[sheets.length - 1].sheet_number >= totalSheets}
+              onClick={() => scrollToSheet(Math.min(totalSheets, sheets[sheets.length - 1].sheet_number + 1))}
+              className="h-10 px-4 rounded-pill bg-accent text-on-accent text-xs font-semibold disabled:opacity-40"
+            >
+              Lembar berikutnya →
+            </button>
+          </div>
+        )}
       </main>
 
       <div className="fixed bottom-0 inset-x-0 h-1 bg-surface-subtle z-30" aria-hidden="true">
@@ -399,7 +454,7 @@ export function TextReaderPage() {
       <PageJumpModal
         open={jumpOpen}
         title="Pergi ke lembar"
-        max={sheets.length || 1}
+        max={totalSheets}
         current={currentSheet}
         onJump={scrollToSheet}
         onClose={() => setJumpOpen(false)}

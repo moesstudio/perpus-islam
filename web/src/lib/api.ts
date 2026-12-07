@@ -256,7 +256,13 @@ export const api = {
     ),
 
   bookSheets: (slug: string, sheet?: number) =>
-    request<{ book: Book; total_sheets: number; current_sheet: number; sheets: BookPage[] }>(
+    request<{
+      book: Book;
+      total_sheets: number;
+      current_sheet: number;
+      sheets: BookPage[];
+      chapters?: { title: string; sheet: number; page: number }[];
+    }>(
       `/api/v1/books/${encodeURIComponent(slug)}/sheets${sheet ? `?sheet=${sheet}` : ""}`
     ),
   translateSheet: (slug: string, sheet: number) =>

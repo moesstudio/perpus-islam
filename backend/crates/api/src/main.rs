@@ -10,6 +10,7 @@ mod state;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
+use axum::extract::DefaultBodyLimit;
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::Method;
 use axum::routing::{delete, get, patch, post};
@@ -134,7 +135,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/v1/admin/books/import-json",
-            post(admin::admin_import_books_json),
+            post(admin::admin_import_books_json).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
         .route(
             "/api/v1/admin/books/{id}",
@@ -143,6 +144,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/v1/admin/books/{id}/pages",
             get(admin::admin_list_book_pages).post(admin::admin_create_book_page),
+        )
+        .route(
+            "/api/v1/admin/books/{id}/pages/bulk",
+            post(admin::admin_create_book_pages_bulk).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
         .route(
             "/api/v1/admin/books/{book_id}/pages/{page_id}",
@@ -196,7 +201,7 @@ async fn main() -> anyhow::Result<()> {
 
     let host_ip: IpAddr = cfg.bind_host.parse().unwrap_or([127, 0, 0, 1].into());
     let port = cfg.port;
-    let state = AppState::initialize(cfg, db_pool)?;
+    let state = AppState::initialize(cfg, db_pool).await?;
     jobs::spawn_background_jobs(state.clone());
 
     let addr = SocketAddr::new(host_ip, port);
@@ -243,7 +248,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_and_home_smoke() {
-        let state = AppState::initialize(AppConfig::for_tests(), None).expect("init state");
+        let state = AppState::initialize(AppConfig::for_tests(), None).await.expect("init state");
         let app = build_router(state);
         let (st, body) = json_call(&app, "GET", "/healthz", None, None).await;
         assert_eq!(st, StatusCode::OK);
@@ -253,7 +258,7 @@ mod tests {
 
     #[tokio::test]
     async fn cross_user_isolation_blocks_second_user() {
-        let state = AppState::initialize(AppConfig::for_tests(), None).expect("init state");
+        let state = AppState::initialize(AppConfig::for_tests(), None).await.expect("init state");
         let app = build_router(state);
 
         let (_, u1) = json_call(
@@ -366,7 +371,7 @@ mod tests {
         let mut cfg = AppConfig::for_tests();
         cfg.payment_provider = "midtrans".to_string();
         let server_key = cfg.midtrans_server_key.clone().expect("key");
-        let state = AppState::initialize(cfg, None).expect("init state");
+        let state = AppState::initialize(cfg, None).await.expect("init state");
         let app = build_router(state);
 
         let (_, reg) = json_call(
@@ -444,7 +449,7 @@ mod tests {
 
     #[tokio::test]
     async fn auth_rate_limit_enforced_on_register() {
-        let state = AppState::initialize(AppConfig::for_tests(), None).expect("init state");
+        let state = AppState::initialize(AppConfig::for_tests(), None).await.expect("init state");
         let app = build_router(state);
 
         for idx in 0..5 {
@@ -480,7 +485,7 @@ mod tests {
 
     #[tokio::test]
     async fn logout_all_and_account_deletion_work() {
-        let state = AppState::initialize(AppConfig::for_tests(), None).expect("init state");
+        let state = AppState::initialize(AppConfig::for_tests(), None).await.expect("init state");
         let app = build_router(state);
 
         let (_, reg) = json_call(
@@ -538,7 +543,7 @@ mod tests {
 
     #[tokio::test]
     async fn pdf_stream_returns_valid_pdf_bytes_unlimited_for_free_users() {
-        let state = AppState::initialize(AppConfig::for_tests(), None).expect("init state");
+        let state = AppState::initialize(AppConfig::for_tests(), None).await.expect("init state");
         let app = build_router(state);
 
         let (_, reg) = json_call(
@@ -582,7 +587,7 @@ mod tests {
 
     #[tokio::test]
     async fn ai_endpoints_require_pro_tier_while_books_and_ibarat_are_free() {
-        let state = AppState::initialize(AppConfig::for_tests(), None).expect("init state");
+        let state = AppState::initialize(AppConfig::for_tests(), None).await.expect("init state");
         let app = build_router(state);
 
         let (_, reg) = json_call(
@@ -666,7 +671,7 @@ mod tests {
         let mut cfg = AppConfig::for_tests();
         cfg.super_admin_email = "boss@moestech.my.id".to_string();
         cfg.super_admin_password = Some("SuperStrongPass123!".to_string());
-        let state = AppState::initialize(cfg, None).expect("state init");
+        let state = AppState::initialize(cfg, None).await.expect("state init");
         let app = build_router(state);
 
         // 1. Guest & regular user blocked from admin endpoints (401 / 403)
@@ -754,6 +759,7 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::CREATED);
         let new_book_id = created_book["book"]["id"].as_str().expect("book id");
+        let new_book_slug = created_book["book"]["slug"].as_str().expect("book slug");
 
         let (st, search_res) = json_call(
             &app,
@@ -783,7 +789,57 @@ mod tests {
         assert_eq!(settings_res["gemini_api_key_masked"], "AIza...9876");
         assert!(!serde_json::to_string(&settings_res).unwrap().contains("AIzaSyTestSecretKey9876"));
 
-        // 7. Delete created test book cleanly
+        // 7. Bulk pages upload requires Super Admin (403 for normal user, 201 for Super Admin)
+        let bulk_payload = serde_json::json!({
+            "recompute": true,
+            "pages": [
+                {
+                    "sheet_number": 2,
+                    "chapter_title": "فصل في الطهارة",
+                    "content_arabic_raw": "الماء الطهور هو الطاهر في نفسه المطهر لغيره",
+                    "translation_id_cached": "Air suci menyucikan..."
+                },
+                {
+                    "sheet_number": 3,
+                    "chapter_title": "فصل في النجاسة",
+                    "content_arabic_raw": "النجاسة كل مستقذر يمنع صحة الصلاة",
+                    "translation_id_cached": "Najis adalah setiap benda kotor..."
+                }
+            ]
+        });
+        let (st, _) = json_call(
+            &app,
+            "POST",
+            &format!("/api/v1/admin/books/{new_book_id}/pages/bulk"),
+            Some(bulk_payload.clone()),
+            Some(user_token),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        let (st, bulk_res) = json_call(
+            &app,
+            "POST",
+            &format!("/api/v1/admin/books/{new_book_id}/pages/bulk"),
+            Some(bulk_payload),
+            Some(admin_token),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        assert_eq!(bulk_res["inserted"], 2);
+
+        let (st, updated_book_detail) = json_call(
+            &app,
+            "GET",
+            &format!("/api/v1/books/{new_book_slug}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(updated_book_detail["book"]["total_digital_sheets"], 3);
+
+        // 8. Delete created test book cleanly
         let (st, del_book) = json_call(&app, "DELETE", &format!("/api/v1/admin/books/{new_book_id}"), None, Some(admin_token)).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(del_book["deleted"], true);
