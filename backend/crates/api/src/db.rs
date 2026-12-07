@@ -583,13 +583,13 @@ pub async fn fetch_book_sheet(
 pub async fn fetch_book_chapters(
     pool: &PgPool,
     book_id: &str,
-) -> Result<Vec<(String, i32, i32)>> {
+) -> Result<Vec<(String, i32, i32, i32)>> {
     let rows = sqlx::query(
-        "SELECT chapter_title, sheet_number, page_number
+        "SELECT chapter_title, volume_number, sheet_number, page_number
          FROM corpus_pages
          WHERE book_id = $1
          ORDER BY sheet_number ASC
-         LIMIT 600",
+         LIMIT 5000",
     )
     .bind(book_id)
     .fetch_all(pool)
@@ -599,6 +599,7 @@ pub async fn fetch_book_chapters(
     for row in rows {
         out.push((
             row.try_get("chapter_title")?,
+            row.try_get::<i32, _>("volume_number").unwrap_or(1).max(1),
             row.try_get("sheet_number")?,
             row.try_get("page_number")?,
         ));

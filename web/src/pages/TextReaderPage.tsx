@@ -9,9 +9,18 @@ import { api, ApiError, Book, BookHighlight, BookPage, StabiloColor } from "../l
 
 interface ChapterEntry {
   title: string;
+  volume?: number;
   sheet: number;
   end_sheet?: number;
   page: number;
+}
+
+interface VolumeEntry {
+  volume: number;
+  label: string;
+  start_sheet: number;
+  end_sheet: number;
+  chapter_count: number;
 }
 
 export function TextReaderPage() {
@@ -38,6 +47,8 @@ export function TextReaderPage() {
   const [jumpOpen, setJumpOpen] = useState(false);
   const [tocOpen, setTocOpen] = useState(false);
   const [tocQuery, setTocQuery] = useState("");
+  const [serverVolumes, setServerVolumes] = useState<VolumeEntry[]>([]);
+  const [selectedVolume, setSelectedVolume] = useState<number | "all">("all");
   const [serverChapters, setServerChapters] = useState<ChapterEntry[] | null>(null);
   const [aiChapters, setAiChapters] = useState<ChapterEntry[] | null>(null);
   const [mappingAi, setMappingAi] = useState(false);
@@ -55,6 +66,7 @@ export function TextReaderPage() {
     if (!slug) return;
     setLoading(true);
     setError(null);
+    setSelectedVolume("all");
     Promise.all([
       api.bookSheets(slug, Number(searchParams.get("sheet")) || undefined),
       api.highlights(slug, "text"),
@@ -63,6 +75,7 @@ export function TextReaderPage() {
         setBook(bookRes.book);
         setSheets(bookRes.sheets);
         setTotalSheets(Math.max(1, bookRes.total_sheets || bookRes.sheets.length));
+        setServerVolumes(bookRes.volumes || []);
         if (bookRes.chapters && bookRes.chapters.length > 0) {
           setServerChapters(bookRes.chapters);
         }
@@ -102,6 +115,9 @@ export function TextReaderPage() {
       setBook(res.book);
       setSheets(res.sheets);
       setTotalSheets(Math.max(1, res.total_sheets || res.sheets.length));
+      if (res.volumes && res.volumes.length > 0) {
+        setServerVolumes(res.volumes);
+      }
       if (res.chapters && res.chapters.length > 0) {
         setServerChapters(res.chapters);
       }
@@ -248,6 +264,9 @@ export function TextReaderPage() {
     setMapNotice(null);
     try {
       const res = await api.mapChapters(slug);
+      if (res.volumes && res.volumes.length > 0) {
+        setServerVolumes(res.volumes);
+      }
       setAiChapters(res.chapters);
       setMapNotice({ kind: "ok", text: "Pasal kitab berhasil dipetakan." });
     } catch (e) {
@@ -272,11 +291,21 @@ export function TextReaderPage() {
     serverChapters ||
     sheets.map((s) => ({
       title: s.chapter_title || `Pasal Lembar ${s.sheet_number}`,
+      volume: s.volume_number,
       sheet: s.sheet_number,
       page: s.page_number,
     }));
 
+  const hasMultipleVolumes = serverVolumes.length > 1;
+  const activeVolumeObj =
+    selectedVolume !== "all"
+      ? serverVolumes.find((v) => v.volume === selectedVolume) || null
+      : null;
+
   const filteredChapters = chapterItems.filter((ch) => {
+    if (selectedVolume !== "all" && (ch.volume || 1) !== selectedVolume) {
+      return false;
+    }
     const q = tocQuery.trim().toLowerCase();
     if (!q) return true;
     return (
@@ -458,7 +487,7 @@ export function TextReaderPage() {
                   </div>
 
                   <span className="text-xs text-muted tabular-nums">
-                    Lembar {page.sheet_number}
+                    Jilid {page.volume_number} · Hlm {page.page_number} · Lembar {page.sheet_number}
                   </span>
                 </div>
               </article>
@@ -541,6 +570,53 @@ export function TextReaderPage() {
               </button>
             </div>
 
+            {hasMultipleVolumes && (
+              <div className="px-4 py-3 border-b border-border bg-surface-subtle flex flex-col gap-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-bold text-text">Pilih Jilid ({serverVolumes.length} jilid)</span>
+                  {activeVolumeObj && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        scrollToSheet(activeVolumeObj.start_sheet);
+                        setTocOpen(false);
+                      }}
+                      className="font-bold text-accent hover:underline"
+                    >
+                      Buka awal {activeVolumeObj.label} (Lembar {activeVolumeObj.start_sheet}) →
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedVolume("all")}
+                    className={`h-8 px-3 rounded-pill text-xs font-semibold shrink-0 border ${
+                      selectedVolume === "all"
+                        ? "bg-accent text-on-accent border-accent"
+                        : "bg-surface text-text border-border hover:bg-surface-subtle"
+                    }`}
+                  >
+                    Semua
+                  </button>
+                  {serverVolumes.map((vol) => (
+                    <button
+                      key={vol.volume}
+                      type="button"
+                      onClick={() => setSelectedVolume(vol.volume)}
+                      className={`h-8 px-3 rounded-pill text-xs font-semibold shrink-0 border ${
+                        selectedVolume === vol.volume
+                          ? "bg-accent text-on-accent border-accent"
+                          : "bg-surface text-text border-border hover:bg-surface-subtle"
+                      }`}
+                    >
+                      {vol.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
             <div className="p-4 border-b border-border">
               <div className="relative">
                 <Search
@@ -593,6 +669,7 @@ export function TextReaderPage() {
                         {ch.title}
                       </span>
                       <span className="text-xs font-semibold text-muted tabular-nums shrink-0">
+                        {hasMultipleVolumes ? `Jilid ${ch.volume || 1} · ` : ""}
                         Lembar {sheetRange}
                       </span>
                     </button>

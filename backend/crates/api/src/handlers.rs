@@ -1127,15 +1127,59 @@ fn clean_chapter_title(raw: &str) -> String {
     }
 }
 
-fn clean_and_dedupe_chapters(raw: Vec<(String, i32, i32)>) -> Vec<serde_json::Value> {
+fn infer_volumes_for_r2(chapters: Vec<crate::r2::R2Chapter>) -> Vec<(String, i32, i32, i32)> {
+    let total_sheets = chapters.len();
+    let has_explicit = chapters.iter().any(|c| c.volume.is_some());
+    if has_explicit {
+        return chapters
+            .into_iter()
+            .map(|c| (c.title, c.volume.unwrap_or(1).max(1), c.sheet, c.page))
+            .collect();
+    }
+
+    let mut out = Vec::with_capacity(total_sheets);
+    let mut current_vol = 1i32;
+    let mut prev_page = -1i32;
+    let mut resets = 0usize;
+
+    for c in &chapters {
+        if prev_page > 10 && c.page < prev_page - 5 {
+            current_vol += 1;
+            resets += 1;
+        }
+        prev_page = c.page;
+        out.push((c.title.clone(), current_vol, c.sheet, c.page));
+    }
+
+    // Jika tidak ada reset nomor halaman cetak namun kitab tebal (>100 lembar), bagi logis per 60 lembar (juz)
+    if resets == 0 && total_sheets > 100 {
+        for item in &mut out {
+            item.1 = 1 + (item.2 - 1).max(0) / 60;
+        }
+    }
+
+    out
+}
+
+fn clean_and_dedupe_chapters(
+    raw: Vec<(String, i32, i32, i32)>,
+) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
     struct Entry {
         title: String,
+        volume: i32,
         start_sheet: i32,
         end_sheet: i32,
         page: i32,
     }
+    struct VolStats {
+        start_sheet: i32,
+        end_sheet: i32,
+        chapter_count: usize,
+    }
+
     let mut merged: Vec<Entry> = Vec::new();
-    for (title_raw, sheet, page) in raw {
+    for (title_raw, vol_raw, sheet, page) in raw {
+        let vol = vol_raw.max(1);
         let title = clean_chapter_title(&title_raw);
         let title = if title.is_empty() {
             format!("Lembar {sheet}")
@@ -1143,29 +1187,59 @@ fn clean_and_dedupe_chapters(raw: Vec<(String, i32, i32)>) -> Vec<serde_json::Va
             title
         };
         if let Some(last) = merged.last_mut() {
-            if last.title == title {
+            if last.volume == vol && last.title == title {
                 last.end_sheet = last.end_sheet.max(sheet);
                 continue;
             }
         }
         merged.push(Entry {
             title,
+            volume: vol,
             start_sheet: sheet,
             end_sheet: sheet,
             page,
         });
     }
-    merged
+
+    let mut vol_map: std::collections::BTreeMap<i32, VolStats> = std::collections::BTreeMap::new();
+    for e in &merged {
+        let st = vol_map.entry(e.volume).or_insert(VolStats {
+            start_sheet: e.start_sheet,
+            end_sheet: e.end_sheet,
+            chapter_count: 0,
+        });
+        st.start_sheet = st.start_sheet.min(e.start_sheet);
+        st.end_sheet = st.end_sheet.max(e.end_sheet);
+        st.chapter_count += 1;
+    }
+
+    let volumes: Vec<serde_json::Value> = vol_map
+        .into_iter()
+        .map(|(vol, st)| {
+            serde_json::json!({
+                "volume": vol,
+                "label": format!("Jilid {vol}"),
+                "start_sheet": st.start_sheet,
+                "end_sheet": st.end_sheet,
+                "chapter_count": st.chapter_count,
+            })
+        })
+        .collect();
+
+    let chapters: Vec<serde_json::Value> = merged
         .into_iter()
         .map(|e| {
             serde_json::json!({
                 "title": e.title,
+                "volume": e.volume,
                 "sheet": e.start_sheet,
                 "end_sheet": e.end_sheet,
                 "page": e.page,
             })
         })
-        .collect()
+        .collect();
+
+    (volumes, chapters)
 }
 
 pub async fn get_book_sheets(
@@ -1198,21 +1272,26 @@ pub async fn get_book_sheets(
             .unwrap_or(1)
     };
 
-    let (mut sheets, total_sheets, current_sheet, chapters) = if crate::r2::is_r2_book(&book) {
+    let (mut sheets, total_sheets, current_sheet, volumes, chapters) = if crate::r2::is_r2_book(&book) {
         if let Some(base) = &state.config.r2_public_base_url {
             let req_sheet = query.sheet.unwrap_or(last_sheet).max(1);
-            let (sheets, total, r2_chapters) =
+            let (mut sheets, total, r2_chapters) =
                 crate::r2::fetch_r2_pages_window(base, &book.slug, req_sheet)
                     .await
                     .map_err(|e| bad_req(format!("Gagal memuat lembaran kitab dari R2: {e}")))?;
-            let chapters = clean_and_dedupe_chapters(
-                r2_chapters
-                    .into_iter()
-                    .map(|c| (c.title, c.sheet, c.page))
-                    .collect(),
-            );
+            let with_vols = infer_volumes_for_r2(r2_chapters);
+            let vol_by_sheet: std::collections::HashMap<i32, i32> = with_vols
+                .iter()
+                .map(|(_, vol, sheet, _)| (*sheet, *vol))
+                .collect();
+            for p in &mut sheets {
+                if let Some(&v) = vol_by_sheet.get(&p.sheet_number) {
+                    p.volume_number = v;
+                }
+            }
+            let (volumes, chapters) = clean_and_dedupe_chapters(with_vols);
             let current = req_sheet.clamp(1, total.max(1));
-            (sheets, total.max(1), current, chapters)
+            (sheets, total.max(1), current, volumes, chapters)
         } else {
             return Err(bad_req("Storage Cloudflare R2 belum dikonfigurasi."));
         }
@@ -1224,9 +1303,9 @@ pub async fn get_book_sheets(
         let chapters_raw = crate::db::fetch_book_chapters(pool, &book.id)
             .await
             .unwrap_or_default();
-        let chapters = clean_and_dedupe_chapters(chapters_raw);
+        let (volumes, chapters) = clean_and_dedupe_chapters(chapters_raw);
         let current = req_sheet.clamp(1, total.max(1));
-        (sheets, total.max(1), current, chapters)
+        (sheets, total.max(1), current, volumes, chapters)
     } else {
         let cat = state.catalog.read().await;
         let mut all_sheets: Vec<turats_core::models::BookPage> = cat
@@ -1238,10 +1317,10 @@ pub async fn get_book_sheets(
         all_sheets.sort_by_key(|p| p.sheet_number);
         let total = all_sheets.len() as i32;
         let current = query.sheet.unwrap_or(last_sheet).clamp(1, total.max(1));
-        let chapters = clean_and_dedupe_chapters(
+        let (volumes, chapters) = clean_and_dedupe_chapters(
             all_sheets
                 .iter()
-                .map(|p| (p.chapter_title.clone(), p.sheet_number, p.page_number))
+                .map(|p| (p.chapter_title.clone(), p.volume_number, p.sheet_number, p.page_number))
                 .collect(),
         );
         let windowed = if all_sheets.len() > 25 {
@@ -1256,7 +1335,7 @@ pub async fn get_book_sheets(
         } else {
             all_sheets
         };
-        (windowed, total.max(1), current, chapters)
+        (windowed, total.max(1), current, volumes, chapters)
     };
 
     for p in &mut sheets {
@@ -1271,6 +1350,7 @@ pub async fn get_book_sheets(
         "total_sheets": total_sheets,
         "current_sheet": current_sheet,
         "sheets": sheets,
+        "volumes": volumes,
         "chapters": chapters,
     })))
 }
@@ -1480,21 +1560,14 @@ pub async fn map_book_chapters(
             .map(|b| (b.id.clone(), crate::r2::is_r2_book(b)))
             .ok_or_else(|| not_found("Kitab tidak ditemukan."))?
     };
-    let chapters: Vec<serde_json::Value> = if is_r2 {
+    let (volumes, chapters) = if is_r2 {
         if let Some(base) = &state.config.r2_public_base_url {
             crate::r2::fetch_r2_meta(base, &slug)
                 .await
-                .map(|m| {
-                    clean_and_dedupe_chapters(
-                        m.chapters
-                            .into_iter()
-                            .map(|c| (c.title, c.sheet, c.page))
-                            .collect(),
-                    )
-                })
+                .map(|m| clean_and_dedupe_chapters(infer_volumes_for_r2(m.chapters)))
                 .unwrap_or_default()
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         }
     } else if let Some(pool) = &state.db_pool {
         clean_and_dedupe_chapters(
@@ -1508,11 +1581,11 @@ pub async fn map_book_chapters(
             cat.pages
                 .iter()
                 .filter(|p| p.book_id == book_id)
-                .map(|p| (p.chapter_title.clone(), p.sheet_number, p.page_number))
+                .map(|p| (p.chapter_title.clone(), p.volume_number, p.sheet_number, p.page_number))
                 .collect(),
         )
     };
-    Ok(Json(serde_json::json!({ "chapters": chapters })))
+    Ok(Json(serde_json::json!({ "volumes": volumes, "chapters": chapters })))
 }
 
 #[derive(Debug, Deserialize)]

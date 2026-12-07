@@ -261,7 +261,8 @@ export const api = {
       total_sheets: number;
       current_sheet: number;
       sheets: BookPage[];
-      chapters?: { title: string; sheet: number; end_sheet?: number; page: number }[];
+      volumes?: { volume: number; label: string; start_sheet: number; end_sheet: number; chapter_count: number }[];
+      chapters?: { title: string; volume?: number; sheet: number; end_sheet?: number; page: number }[];
     }>(
       `/api/v1/books/${encodeURIComponent(slug)}/sheets${sheet ? `?sheet=${sheet}` : ""}`
     ),
@@ -276,7 +277,10 @@ export const api = {
       { method: "POST" }
     ),
   mapChapters: (slug: string) =>
-    request<{ chapters: { title: string; sheet: number; end_sheet?: number; page: number }[] }>(
+    request<{
+      volumes?: { volume: number; label: string; start_sheet: number; end_sheet: number; chapter_count: number }[];
+      chapters: { title: string; volume?: number; sheet: number; end_sheet?: number; page: number }[];
+    }>(
       `/api/v1/books/${encodeURIComponent(slug)}/chapters/map`,
       { method: "POST" }
     ),

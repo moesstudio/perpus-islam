@@ -7,6 +7,8 @@ pub struct R2Chapter {
     pub title: String,
     pub sheet: i32,
     pub page: i32,
+    #[serde(default)]
+    pub volume: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
