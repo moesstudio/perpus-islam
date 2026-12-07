@@ -132,6 +132,7 @@ function sanitizeArabicText(raw: string): string {
 }
 
 interface DisplaySegment {
+  sheetNumber: number;
   text: string;
   sentenceIdx: number;
   trailingComma: boolean;
@@ -139,94 +140,178 @@ interface DisplaySegment {
 
 interface DisplayPage {
   page: BookPage;
+  endSheetNumber: number;
   partIndex: number;
   partTotal: number;
+  isPrimaryAnchor: boolean;
   segments: DisplaySegment[];
 }
 
-function splitLongSegment(text: string, sentenceIdx: number, hasCommaAfter: boolean, maxChars: number): DisplaySegment[] {
+function splitLongSegment(
+  sheetNumber: number,
+  text: string,
+  sentenceIdx: number,
+  hasCommaAfter: boolean,
+  maxChars: number
+): DisplaySegment[] {
   const words = text.split(/\s+/).filter(Boolean);
   if (words.length <= 1) {
-    return [{ text, sentenceIdx, trailingComma: hasCommaAfter }];
+    return [{ sheetNumber, text, sentenceIdx, trailingComma: hasCommaAfter }];
   }
   const out: DisplaySegment[] = [];
   let buf = "";
   for (const w of words) {
     if (buf && buf.length + 1 + w.length > maxChars) {
-      out.push({ text: buf, sentenceIdx, trailingComma: false });
+      out.push({ sheetNumber, text: buf, sentenceIdx, trailingComma: false });
       buf = w;
     } else {
       buf = buf ? `${buf} ${w}` : w;
     }
   }
   if (buf) {
-    out.push({ text: buf, sentenceIdx, trailingComma: hasCommaAfter });
+    out.push({ sheetNumber, text: buf, sentenceIdx, trailingComma: hasCommaAfter });
   }
   return out;
 }
 
-function splitSheetIntoDisplayPages(page: BookPage, arabicText: string, targetChars: number): DisplayPage[] {
-  const rawSentences = arabicText.split("،").filter((s) => s.trim().length > 0);
-  if (rawSentences.length === 0) {
-    return [{ page, partIndex: 0, partTotal: 1, segments: [] }];
-  }
+function paginateSheetsIntoDisplayPages(
+  sheets: BookPage[],
+  getArabicText: (p: BookPage) => string,
+  volumeStartSheets: Map<number, number>,
+  chapterHeadingBySheet: Map<number, string>,
+  targetChars: number
+): DisplayPage[] {
+  if (sheets.length === 0) return [];
 
-  // Pecah hanya segmen raksasa (> 55% target) agar kalimat sangat panjang tanpa koma bisa terbagi seimbang
-  const segmentChunkLimit = Math.max(220, Math.round(targetChars * 0.55));
-  const allSegments: DisplaySegment[] = [];
-  rawSentences.forEach((seg, idx) => {
-    const hasCommaAfter = idx < rawSentences.length - 1;
-    if (seg.length <= segmentChunkLimit) {
-      allSegments.push({ text: seg, sentenceIdx: idx, trailingComma: hasCommaAfter });
+  // Kelompokkan lembar berurutan dalam Jilid & Bab yang sama agar mengalir penuh seukuran 1 layar
+  const runs: BookPage[][] = [];
+  let currRun: BookPage[] = [];
+  for (let i = 0; i < sheets.length; i++) {
+    const s = sheets[i];
+    const startsNew =
+      i === 0 || volumeStartSheets.has(s.sheet_number) || chapterHeadingBySheet.has(s.sheet_number);
+    if (startsNew && currRun.length > 0) {
+      runs.push(currRun);
+      currRun = [s];
     } else {
-      allSegments.push(...splitLongSegment(seg, idx, hasCommaAfter, segmentChunkLimit));
-    }
-  });
-
-  const totalLen = allSegments.reduce(
-    (sum, seg) => sum + seg.text.length + (seg.trailingComma ? 1 : 0),
-    0
-  );
-
-  // Hindari memecah jika hanya sedikit melebihi 1 layar (mencegah halaman sisa tanggung)
-  if (totalLen <= Math.round(targetChars * 1.18)) {
-    return [{ page, partIndex: 0, partTotal: 1, segments: allSegments }];
-  }
-
-  const numParts = Math.max(2, Math.round(totalLen / targetChars));
-  const balancedTarget = Math.ceil(totalLen / numParts);
-
-  const buckets: DisplaySegment[][] = [];
-  let currBucket: DisplaySegment[] = [];
-  let currLen = 0;
-
-  for (let i = 0; i < allSegments.length; i++) {
-    const seg = allSegments[i];
-    const segLen = seg.text.length + (seg.trailingComma ? 1 : 0);
-    const canSplitMore = buckets.length < numParts - 1;
-    if (
-      canSplitMore &&
-      currBucket.length > 0 &&
-      (currLen >= balancedTarget * 0.88 || currLen + segLen > balancedTarget * 1.15)
-    ) {
-      buckets.push(currBucket);
-      currBucket = [seg];
-      currLen = segLen;
-    } else {
-      currBucket.push(seg);
-      currLen += segLen;
+      currRun.push(s);
     }
   }
-  if (currBucket.length > 0) {
-    buckets.push(currBucket);
+  if (currRun.length > 0) runs.push(currRun);
+
+  const segmentChunkLimit = Math.max(200, Math.round(targetChars * 0.45));
+  const out: DisplayPage[] = [];
+  const seenAnchors = new Set<number>();
+
+  for (const run of runs) {
+    const runSegments: DisplaySegment[] = [];
+    for (const p of run) {
+      const arabicText = getArabicText(p);
+      const rawSentences = arabicText.split("،").filter((s) => s.trim().length > 0);
+      rawSentences.forEach((seg, idx) => {
+        const hasCommaAfter = idx < rawSentences.length - 1;
+        if (seg.length <= segmentChunkLimit) {
+          runSegments.push({
+            sheetNumber: p.sheet_number,
+            text: seg,
+            sentenceIdx: idx,
+            trailingComma: hasCommaAfter,
+          });
+        } else {
+          runSegments.push(
+            ...splitLongSegment(p.sheet_number, seg, idx, hasCommaAfter, segmentChunkLimit)
+          );
+        }
+      });
+    }
+
+    if (runSegments.length === 0) {
+      const firstPage = run[0];
+      const anchor = !seenAnchors.has(firstPage.sheet_number);
+      seenAnchors.add(firstPage.sheet_number);
+      out.push({
+        page: firstPage,
+        endSheetNumber: run[run.length - 1].sheet_number,
+        partIndex: 0,
+        partTotal: 1,
+        isPrimaryAnchor: anchor,
+        segments: [],
+      });
+      continue;
+    }
+
+    const totalLen = runSegments.reduce(
+      (sum, seg) => sum + seg.text.length + (seg.trailingComma ? 1 : 0),
+      0
+    );
+
+    const buckets: DisplaySegment[][] = [];
+    if (totalLen <= Math.round(targetChars * 1.15)) {
+      buckets.push(runSegments);
+    } else {
+      let currBucket: DisplaySegment[] = [];
+      let currLen = 0;
+      for (const seg of runSegments) {
+        const segLen = seg.text.length + (seg.trailingComma ? 1 : 0);
+        if (currBucket.length > 0 && currLen + segLen > targetChars) {
+          buckets.push(currBucket);
+          currBucket = [seg];
+          currLen = segLen;
+        } else {
+          currBucket.push(seg);
+          currLen += segLen;
+        }
+      }
+      if (currBucket.length > 0) buckets.push(currBucket);
+
+      // Jika halaman terakhir run terlalu pendek (< 35% target), ratakan dua halaman terakhir
+      if (buckets.length >= 2) {
+        const last = buckets[buckets.length - 1];
+        const lastLen = last.reduce((s, x) => s + x.text.length + 1, 0);
+        if (lastLen < targetChars * 0.35) {
+          const combined = [...buckets[buckets.length - 2], ...last];
+          const combinedLen = combined.reduce((s, x) => s + x.text.length + 1, 0);
+          const half = Math.ceil(combinedLen / 2);
+          const b1: DisplaySegment[] = [];
+          const b2: DisplaySegment[] = [];
+          let b1Len = 0;
+          for (const seg of combined) {
+            if (b1.length > 0 && b1Len >= half) {
+              b2.push(seg);
+            } else {
+              b1.push(seg);
+              b1Len += seg.text.length + 1;
+            }
+          }
+          if (b2.length > 0) {
+            buckets[buckets.length - 2] = b1;
+            buckets[buckets.length - 1] = b2;
+          } else {
+            buckets.pop();
+            buckets[buckets.length - 1] = combined;
+          }
+        }
+      }
+    }
+
+    buckets.forEach((segments, idx) => {
+      const startSn = segments[0]?.sheetNumber ?? run[0].sheet_number;
+      const endSn = segments[segments.length - 1]?.sheetNumber ?? startSn;
+      const startPage = run.find((p) => p.sheet_number === startSn) || run[0];
+      const anchor = !seenAnchors.has(startPage.sheet_number);
+      seenAnchors.add(startPage.sheet_number);
+      out.push({
+        page: startPage,
+        endSheetNumber: endSn,
+        partIndex: idx,
+        partTotal: buckets.length,
+        isPrimaryAnchor: anchor,
+        segments,
+      });
+    });
   }
 
-  return buckets.map((segments, idx) => ({
-    page,
-    partIndex: idx,
-    partTotal: buckets.length,
-    segments,
-  }));
+  return out;
 }
 
 export function TextReaderPage() {
@@ -499,13 +584,28 @@ export function TextReaderPage() {
     if (sheets.some((s) => s.sheet_number === clamped)) {
       if (spreadMode === "spread") {
         const foundIdx = spreadGroups.findIndex((grp) =>
-          grp.some((dp) => dp.page.sheet_number === clamped && dp.partIndex === 0)
+          grp.some((dp) => dp.page.sheet_number <= clamped && dp.endSheetNumber >= clamped)
         );
         if (foundIdx >= 0) setActiveSpreadIdx(foundIdx);
         window.scrollTo({ top: 0, behavior: "smooth" });
       } else {
-        const el = document.getElementById(`sheet-${clamped}`);
-        if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+        const directEl = document.getElementById(`sheet-${clamped}`);
+        if (directEl) {
+          directEl.scrollIntoView({ behavior: "smooth", block: "start" });
+        } else {
+          const containing = displayPages.find(
+            (dp) => dp.page.sheet_number <= clamped && dp.endSheetNumber >= clamped
+          );
+          if (containing) {
+            document
+              .getElementById(
+                containing.isPrimaryAnchor
+                  ? `sheet-${containing.page.sheet_number}`
+                  : `sheet-${containing.page.sheet_number}-p${containing.partIndex + 1}`
+              )
+              ?.scrollIntoView({ behavior: "smooth", block: "start" });
+          }
+        }
       }
       return;
     }
@@ -852,25 +952,28 @@ export function TextReaderPage() {
     return map;
   }, [chapterItems, sheets, volumeStartSheets]);
 
-  const baseCharsPerPage = isSpread ? 920 : isMobile ? 760 : 1150;
+  const baseCharsPerPage = isSpread ? 920 : isMobile ? 820 : 1180;
   const maxCharsPerPage = Math.max(
-    420,
+    460,
     Math.round(baseCharsPerPage * (100 / Math.max(85, preferences.arabic_font_scale_pct)))
   );
 
   const displayPages = useMemo(() => {
-    const out: DisplayPage[] = [];
-    for (const page of sheets) {
-      const useCachedHarakat =
-        preferences.prefer_harakat && Boolean(page.content_with_harakat_cached);
-      const rawText =
-        vocalized[page.sheet_number] ||
-        (useCachedHarakat ? page.content_with_harakat_cached : page.content_arabic_raw);
-      const arabicText = sanitizeArabicText(rawText);
-      out.push(...splitSheetIntoDisplayPages(page, arabicText, maxCharsPerPage));
-    }
-    return out;
-  }, [sheets, vocalized, preferences.prefer_harakat, maxCharsPerPage]);
+    return paginateSheetsIntoDisplayPages(
+      sheets,
+      (page) => {
+        const useCachedHarakat =
+          preferences.prefer_harakat && Boolean(page.content_with_harakat_cached);
+        const rawText =
+          vocalized[page.sheet_number] ||
+          (useCachedHarakat ? page.content_with_harakat_cached : page.content_arabic_raw);
+        return sanitizeArabicText(rawText);
+      },
+      volumeStartSheets,
+      chapterHeadingBySheet,
+      maxCharsPerPage
+    );
+  }, [sheets, vocalized, preferences.prefer_harakat, volumeStartSheets, chapterHeadingBySheet, maxCharsPerPage]);
 
   const spreadGroups = useMemo(() => {
     const groups: DisplayPage[][] = [];
@@ -883,7 +986,7 @@ export function TextReaderPage() {
         const second = displayPages[i + 1];
         const secondStartsNewVol =
           second &&
-          second.partIndex === 0 &&
+          second.isPrimaryAnchor &&
           volumeStartSheets.has(second.page.sheet_number);
         if (second && !secondStartsNewVol) {
           groups.push([first, second]);
@@ -901,7 +1004,7 @@ export function TextReaderPage() {
   useEffect(() => {
     if (!isSpread || spreadGroups.length === 0) return;
     const targetIdx = spreadGroups.findIndex((grp) =>
-      grp.some((dp) => dp.page.sheet_number === currentSheet && dp.partIndex === 0)
+      grp.some((dp) => dp.page.sheet_number <= currentSheet && dp.endSheetNumber >= currentSheet)
     );
     if (targetIdx >= 0) {
       setActiveSpreadIdx(targetIdx);
@@ -1184,12 +1287,12 @@ export function TextReaderPage() {
           visibleSpreadGroups.map((pair) => {
             const firstDp = pair[0];
             const pairVolStart =
-              firstDp.partIndex === 0 ? volumeStartSheets.get(firstDp.page.sheet_number) : undefined;
+              firstDp.isPrimaryAnchor ? volumeStartSheets.get(firstDp.page.sheet_number) : undefined;
             const totalVolCount = Math.max(book?.total_volumes || 1, serverVolumes.length || 1);
 
             const renderCard = (dp: DisplayPage, spreadSide?: "right" | "left") => {
-              const { page, partIndex, partTotal, segments } = dp;
-              const isFirstPart = partIndex === 0;
+              const { page, endSheetNumber, partIndex, partTotal, isPrimaryAnchor, segments } = dp;
+              const isFirstPart = isPrimaryAnchor && partIndex === 0;
               const isLastPart = partIndex === partTotal - 1;
               const isSheetSaved = savedSheet === page.sheet_number;
               const joinedSegText = segments.map((s) => s.text).join(" ");
@@ -1205,11 +1308,11 @@ export function TextReaderPage() {
                   ? "lg:rounded-l-none lg:min-h-[calc(100dvh-13.5rem)] lg:shadow-[inset_16px_0_24px_-18px_rgba(0,0,0,0.35)]"
                   : spreadSide === "left"
                   ? "lg:rounded-r-none lg:min-h-[calc(100dvh-13.5rem)] lg:border-r-0 lg:shadow-[inset_-16px_0_24px_-18px_rgba(0,0,0,0.35)]"
-                  : "";
+                  : "min-h-[calc(100dvh-9.5rem)] sm:min-h-[calc(100dvh-11rem)]";
 
               return (
                 <article
-                  id={isFirstPart ? `sheet-${page.sheet_number}` : `sheet-${page.sheet_number}-p${partIndex + 1}`}
+                  id={isPrimaryAnchor ? `sheet-${page.sheet_number}` : `sheet-${page.sheet_number}-p${partIndex + 1}`}
                   data-sheet-number={page.sheet_number}
                   key={`${page.id}-p${partIndex}`}
                   dir="ltr"
@@ -1281,7 +1384,7 @@ export function TextReaderPage() {
                           {segments.map((seg, idx) => {
                             const hl = highlights.find(
                               (h) =>
-                                h.page_or_sheet_number === page.sheet_number &&
+                                h.page_or_sheet_number === seg.sheetNumber &&
                                 (h.selection_payload as { sentenceIdx?: number }).sentenceIdx === seg.sentenceIdx
                             );
                             const colorCls = hl ? `stabilo-${hl.color}` : "";
@@ -1290,8 +1393,8 @@ export function TextReaderPage() {
                               normalizeArabicForSearch(seg.text).includes(normalizedQuery);
                             return (
                               <span
-                                key={`${seg.sentenceIdx}-${idx}`}
-                                onClick={() => handleWordOrSentenceClick(page.sheet_number, seg.sentenceIdx)}
+                                key={`${seg.sheetNumber}-${seg.sentenceIdx}-${idx}`}
+                                onClick={() => handleWordOrSentenceClick(seg.sheetNumber, seg.sentenceIdx)}
                                 className={`${colorCls} ${
                                   matchSeg && !colorCls ? "bg-gold-surface ring-1 ring-gold/50 rounded-sm px-0.5" : ""
                                 } ${dockOpen ? "cursor-pointer rounded-sm px-0.5" : ""}`}
@@ -1363,7 +1466,10 @@ export function TextReaderPage() {
                       </span>
                       <span aria-hidden="true">·</span>
                       <span>
-                        Jilid {page.volume_number} · Hlm {page.page_number} · Lembar {page.sheet_number}
+                        Jilid {page.volume_number} · Hlm {page.page_number} · Lembar{" "}
+                        {endSheetNumber > page.sheet_number
+                          ? `${page.sheet_number}–${endSheetNumber}`
+                          : page.sheet_number}
                         {partTotal > 1 ? ` (${partIndex + 1}/${partTotal})` : ""}
                       </span>
                     </div>
