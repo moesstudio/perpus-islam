@@ -147,12 +147,16 @@ interface DisplayPage {
   segments: DisplaySegment[];
 }
 
+function visibleArabicLength(text: string): number {
+  return text.replace(/[\u064B-\u065F\u0670\u0640]/g, "").length;
+}
+
 function splitLongSegment(
   sheetNumber: number,
   text: string,
   sentenceIdx: number,
   hasCommaAfter: boolean,
-  maxChars: number
+  maxVisibleChars: number
 ): DisplaySegment[] {
   const words = text.split(/\s+/).filter(Boolean);
   if (words.length <= 1) {
@@ -160,12 +164,16 @@ function splitLongSegment(
   }
   const out: DisplaySegment[] = [];
   let buf = "";
+  let bufVis = 0;
   for (const w of words) {
-    if (buf && buf.length + 1 + w.length > maxChars) {
+    const wVis = visibleArabicLength(w);
+    if (buf && bufVis + 1 + wVis > maxVisibleChars) {
       out.push({ sheetNumber, text: buf, sentenceIdx, trailingComma: false });
       buf = w;
+      bufVis = wVis;
     } else {
       buf = buf ? `${buf} ${w}` : w;
+      bufVis = bufVis ? bufVis + 1 + wVis : wVis;
     }
   }
   if (buf) {
@@ -179,7 +187,8 @@ function paginateSheetsIntoDisplayPages(
   getArabicText: (p: BookPage) => string,
   volumeStartSheets: Map<number, number>,
   chapterHeadingBySheet: Map<number, string>,
-  targetChars: number
+  targetChars: number,
+  charsPerLine: number
 ): DisplayPage[] {
   if (sheets.length === 0) return [];
 
@@ -199,7 +208,16 @@ function paginateSheetsIntoDisplayPages(
   }
   if (currRun.length > 0) runs.push(currRun);
 
-  const segmentChunkLimit = Math.max(200, Math.round(targetChars * 0.45));
+  const segmentCost = (seg: DisplaySegment): number => {
+    const nlCount = (seg.text.match(/\n/g) || []).length;
+    return (
+      visibleArabicLength(seg.text) +
+      (seg.trailingComma ? 1 : 0) +
+      nlCount * Math.round(charsPerLine * 0.55)
+    );
+  };
+
+  const segmentChunkLimit = Math.max(160, Math.round(targetChars * 0.35));
   const out: DisplayPage[] = [];
   const seenAnchors = new Set<number>();
 
@@ -210,7 +228,7 @@ function paginateSheetsIntoDisplayPages(
       const rawSentences = arabicText.split("،").filter((s) => s.trim().length > 0);
       rawSentences.forEach((seg, idx) => {
         const hasCommaAfter = idx < rawSentences.length - 1;
-        if (seg.length <= segmentChunkLimit) {
+        if (visibleArabicLength(seg) <= segmentChunkLimit) {
           runSegments.push({
             sheetNumber: p.sheet_number,
             text: seg,
@@ -240,55 +258,61 @@ function paginateSheetsIntoDisplayPages(
       continue;
     }
 
-    const totalLen = runSegments.reduce(
-      (sum, seg) => sum + seg.text.length + (seg.trailingComma ? 1 : 0),
-      0
-    );
+    const hasFirstChapterBanner = chapterHeadingBySheet.has(run[0].sheet_number);
+    const firstPageCap = hasFirstChapterBanner
+      ? Math.max(260, targetChars - Math.round(charsPerLine * 2.2))
+      : targetChars;
+
+    const totalCost = runSegments.reduce((sum, seg) => sum + segmentCost(seg), 0);
 
     const buckets: DisplaySegment[][] = [];
-    if (totalLen <= Math.round(targetChars * 1.15)) {
+    if (totalCost <= Math.round(firstPageCap * 1.12)) {
       buckets.push(runSegments);
     } else {
       let currBucket: DisplaySegment[] = [];
-      let currLen = 0;
+      let currCost = 0;
       for (const seg of runSegments) {
-        const segLen = seg.text.length + (seg.trailingComma ? 1 : 0);
-        if (currBucket.length > 0 && currLen + segLen > targetChars) {
+        const cost = segmentCost(seg);
+        const cap = buckets.length === 0 ? firstPageCap : targetChars;
+        if (currBucket.length > 0 && currCost + cost > cap) {
           buckets.push(currBucket);
           currBucket = [seg];
-          currLen = segLen;
+          currCost = cost;
         } else {
           currBucket.push(seg);
-          currLen += segLen;
+          currCost += cost;
         }
       }
       if (currBucket.length > 0) buckets.push(currBucket);
 
-      // Jika halaman terakhir run terlalu pendek (< 35% target), ratakan dua halaman terakhir
+      // Jika halaman terakhir run terlalu pendek (< 32% target), ratakan dua halaman terakhir
       if (buckets.length >= 2) {
         const last = buckets[buckets.length - 1];
-        const lastLen = last.reduce((s, x) => s + x.text.length + 1, 0);
-        if (lastLen < targetChars * 0.35) {
+        const lastCost = last.reduce((s, x) => s + segmentCost(x), 0);
+        if (lastCost < targetChars * 0.32) {
           const combined = [...buckets[buckets.length - 2], ...last];
-          const combinedLen = combined.reduce((s, x) => s + x.text.length + 1, 0);
-          const half = Math.ceil(combinedLen / 2);
-          const b1: DisplaySegment[] = [];
-          const b2: DisplaySegment[] = [];
-          let b1Len = 0;
-          for (const seg of combined) {
-            if (b1.length > 0 && b1Len >= half) {
-              b2.push(seg);
-            } else {
-              b1.push(seg);
-              b1Len += seg.text.length + 1;
-            }
-          }
-          if (b2.length > 0) {
-            buckets[buckets.length - 2] = b1;
-            buckets[buckets.length - 1] = b2;
-          } else {
+          const combinedCost = combined.reduce((s, x) => s + segmentCost(x), 0);
+          const prevCap = buckets.length === 2 ? firstPageCap : targetChars;
+          if (combinedCost <= prevCap * 1.1) {
             buckets.pop();
             buckets[buckets.length - 1] = combined;
+          } else {
+            const half = Math.ceil(combinedCost / 2);
+            const b1: DisplaySegment[] = [];
+            const b2: DisplaySegment[] = [];
+            let b1Cost = 0;
+            for (const seg of combined) {
+              if (b1.length > 0 && b1Cost >= half) {
+                b2.push(seg);
+              } else {
+                b1.push(seg);
+                b1Cost += segmentCost(seg);
+              }
+            }
+            if (b2.length > 0) {
+              buckets[buckets.length - 2] = b1;
+              buckets[buckets.length - 1] = b2;
+            }
           }
         }
       }
@@ -355,12 +379,15 @@ export function TextReaderPage() {
     }
   });
   const [activeSpreadIdx, setActiveSpreadIdx] = useState(0);
-  const [viewportWidth, setViewportWidth] = useState<number>(() =>
-    typeof window !== "undefined" ? window.innerWidth : 1024
+  const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>(() =>
+    typeof window !== "undefined"
+      ? { w: window.innerWidth, h: window.innerHeight }
+      : { w: 1024, h: 780 }
   );
 
   useEffect(() => {
-    const onResize = () => setViewportWidth(window.innerWidth);
+    const onResize = () =>
+      setViewportSize({ w: window.innerWidth, h: window.innerHeight });
     window.addEventListener("resize", onResize, { passive: true });
     return () => window.removeEventListener("resize", onResize);
   }, []);
@@ -892,7 +919,7 @@ export function TextReaderPage() {
       ? "font-arabic-naskh"
       : "font-arabic-uthmanic";
 
-  const isMobile = viewportWidth < 640;
+  const isMobile = viewportSize.w < 640;
   const isSpread = spreadMode === "spread";
   const fontSizeRem = (
     (isSpread ? 1.24 : isMobile ? 1.28 : 1.38) *
@@ -952,11 +979,19 @@ export function TextReaderPage() {
     return map;
   }, [chapterItems, sheets, volumeStartSheets]);
 
-  const baseCharsPerPage = isSpread ? 920 : isMobile ? 820 : 1180;
-  const maxCharsPerPage = Math.max(
-    460,
-    Math.round(baseCharsPerPage * (100 / Math.max(85, preferences.arabic_font_scale_pct)))
+  const fontSizePx = Number(fontSizeRem) * 16;
+  const lineHeightNum = isSpread || isMobile ? 2.05 : 2.18;
+  const lineHeightPx = fontSizePx * lineHeightNum;
+  const cardInnerHeightPx = Math.max(
+    340,
+    viewportSize.h - (isSpread ? 330 : isMobile ? 260 : 290)
   );
+  const cardInnerWidthPx = isSpread
+    ? Math.min(540, Math.max(320, viewportSize.w / 2 - 76))
+    : Math.min(680, Math.max(280, viewportSize.w - 76));
+  const linesPerCard = Math.max(8, Math.floor(cardInnerHeightPx / lineHeightPx));
+  const charsPerLine = Math.max(24, Math.floor(cardInnerWidthPx / (fontSizePx * 0.47)));
+  const targetVisibleChars = Math.max(320, Math.round(linesPerCard * charsPerLine * 0.94));
 
   const displayPages = useMemo(() => {
     return paginateSheetsIntoDisplayPages(
@@ -971,9 +1006,18 @@ export function TextReaderPage() {
       },
       volumeStartSheets,
       chapterHeadingBySheet,
-      maxCharsPerPage
+      targetVisibleChars,
+      charsPerLine
     );
-  }, [sheets, vocalized, preferences.prefer_harakat, volumeStartSheets, chapterHeadingBySheet, maxCharsPerPage]);
+  }, [
+    sheets,
+    vocalized,
+    preferences.prefer_harakat,
+    volumeStartSheets,
+    chapterHeadingBySheet,
+    targetVisibleChars,
+    charsPerLine,
+  ]);
 
   const spreadGroups = useMemo(() => {
     const groups: DisplayPage[][] = [];
