@@ -88,8 +88,13 @@ pub async fn generate_rag_answer(
     question: &str,
     snippets: &[RagSnippet],
 ) -> Result<Option<String>> {
-    if snippets.is_empty() || !cfg.llm_configured() {
+    if !cfg.llm_configured() {
         return Ok(None);
+    }
+
+    if snippets.is_empty() {
+        let system = "Anda adalah asisten Perpus Islam, ruang baca kitab turats. Jawab ramah, ringkas, dan jujur dalam bahasa Indonesia. Untuk sapaan atau pertanyaan umum, jawab biasa. Untuk pertanyaan hukum/fikih, jelaskan secara hati-hati, sebutkan pendapat ulama mazhab yang masyhur bila tahu, dan tegaskan bahwa jawaban ini belum dirujuk langsung dari korpus kitab Perpus Islam sehingga perlu dicek ke kitab atau guru. Jangan mengarang nomor juz/halaman.";
+        return call_llm_prompt(cfg, system, question).await;
     }
 
     let mut context_block = String::new();
@@ -142,6 +147,23 @@ pub async fn vocalize_arabic_page(cfg: &AppConfig, arabic_text: &str) -> Result<
         arabic_text
     );
     call_llm_prompt(cfg, system, &prompt).await
+}
+
+/// Membuang blok penalaran `<think>...</think>` yang sering dikeluarkan model Qwen/DeepSeek.
+fn strip_think_blocks(text: &str) -> String {
+    let mut out = text.to_string();
+    while let Some(start) = out.find("<think>") {
+        match out[start..].find("</think>") {
+            Some(rel_end) => {
+                out.replace_range(start..start + rel_end + "</think>".len(), "");
+            }
+            None => {
+                out.truncate(start);
+                break;
+            }
+        }
+    }
+    out.trim().to_string()
 }
 
 async fn call_llm_prompt(cfg: &AppConfig, system: &str, prompt: &str) -> Result<Option<String>> {
@@ -198,7 +220,10 @@ async fn call_llm_prompt(cfg: &AppConfig, system: &str, prompt: &str) -> Result<
             }
             let body: serde_json::Value = resp.json().await?;
             if let Some(text) = body["choices"][0]["message"]["content"].as_str() {
-                return Ok(Some(text.trim().to_string()));
+                let cleaned = strip_think_blocks(text);
+                if !cleaned.is_empty() {
+                    return Ok(Some(cleaned));
+                }
             }
         }
     }
