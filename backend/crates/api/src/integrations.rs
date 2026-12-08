@@ -175,8 +175,14 @@ async fn call_llm_prompt(cfg: &AppConfig, system: &str, prompt: &str) -> Result<
         }
     } else if cfg.llm_provider == "openai" {
         if let Some(key) = &cfg.openai_api_key {
+            let base = cfg.openai_base_url.trim_end_matches('/');
+            let endpoint = if base.ends_with("/chat/completions") {
+                base.to_string()
+            } else {
+                format!("{base}/chat/completions")
+            };
             let resp = client
-                .post("https://api.openai.com/v1/chat/completions")
+                .post(endpoint)
                 .bearer_auth(key)
                 .json(&serde_json::json!({
                     "model": cfg.openai_model,
@@ -188,7 +194,7 @@ async fn call_llm_prompt(cfg: &AppConfig, system: &str, prompt: &str) -> Result<
                 .send()
                 .await?;
             if !resp.status().is_success() {
-                bail!("OpenAI API mengembalikan status {}", resp.status());
+                bail!("OpenAI / LM Studio API mengembalikan status {}", resp.status());
             }
             let body: serde_json::Value = resp.json().await?;
             if let Some(text) = body["choices"][0]["message"]["content"].as_str() {

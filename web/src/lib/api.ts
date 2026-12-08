@@ -473,6 +473,7 @@ export const api = {
     llm_provider: "gemini" | "openai";
     gemini_model: string;
     openai_model: string;
+    openai_base_url: string;
     gemini_api_key: string;
     openai_api_key: string;
     payment_provider: "sandbox" | "midtrans" | "xendit";
@@ -540,6 +541,7 @@ export interface AdminSystemSettings {
   llm_provider: "gemini" | "openai";
   gemini_model: string;
   openai_model: string;
+  openai_base_url: string;
   gemini_api_key_configured: boolean;
   gemini_api_key_masked: string | null;
   openai_api_key_configured: boolean;

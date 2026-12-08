@@ -66,6 +66,8 @@ pub struct RuntimeSettings {
     #[serde(default)]
     pub openai_model: Option<String>,
     #[serde(default)]
+    pub openai_base_url: Option<String>,
+    #[serde(default)]
     pub gemini_api_key: Option<String>,
     #[serde(default)]
     pub openai_api_key: Option<String>,
@@ -215,6 +217,9 @@ impl AppState {
         }
         if let Some(m) = rt.openai_model.as_deref().filter(|s| !s.trim().is_empty()) {
             cfg.openai_model = m.trim().to_string();
+        }
+        if let Some(u) = rt.openai_base_url.as_deref().filter(|s| !s.trim().is_empty()) {
+            cfg.openai_base_url = u.trim().trim_end_matches('/').to_string();
         }
         if let Some(k) = rt.gemini_api_key.as_deref().filter(|s| !s.trim().is_empty()) {
             cfg.gemini_api_key = Some(k.trim().to_string());

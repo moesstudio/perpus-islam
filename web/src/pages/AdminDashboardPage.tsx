@@ -55,6 +55,7 @@ export function AdminDashboardPage() {
   const [llmProvider, setLlmProvider] = useState<"gemini" | "openai">("gemini");
   const [geminiModel, setGeminiModel] = useState("gemini-2.5-flash");
   const [openaiModel, setOpenaiModel] = useState("gpt-4o-mini");
+  const [openaiBaseUrl, setOpenaiBaseUrl] = useState("https://api.openai.com/v1");
   const [geminiApiKey, setGeminiApiKey] = useState("");
   const [openaiApiKey, setOpenaiApiKey] = useState("");
   const [paymentProvider, setPaymentProvider] = useState<"sandbox" | "midtrans" | "xendit">("sandbox");
@@ -81,6 +82,7 @@ export function AdminDashboardPage() {
       setLlmProvider(cfg.llm_provider);
       setGeminiModel(cfg.gemini_model);
       setOpenaiModel(cfg.openai_model);
+      setOpenaiBaseUrl(cfg.openai_base_url || "https://api.openai.com/v1");
       setPaymentProvider(cfg.payment_provider);
       setAnnouncementBanner(cfg.announcement_banner || "");
     } catch (e) {
@@ -332,6 +334,7 @@ export function AdminDashboardPage() {
         llm_provider: llmProvider,
         gemini_model: geminiModel,
         openai_model: openaiModel,
+        openai_base_url: openaiBaseUrl.trim(),
         payment_provider: paymentProvider,
         announcement_banner: announcementBanner,
       };
@@ -960,7 +963,7 @@ export function AdminDashboardPage() {
                   className="w-full h-10 px-3 rounded-md border border-border-input bg-surface text-sm text-text"
                 >
                   <option value="gemini">Google Gemini</option>
-                  <option value="openai">OpenAI</option>
+                  <option value="openai">OpenAI / LM Studio (Compatible)</option>
                 </select>
               </div>
               <div>
@@ -993,12 +996,13 @@ export function AdminDashboardPage() {
               </div>
               <div>
                 <label htmlFor="cfg-oai-model" className="text-xs font-semibold text-text block mb-1">
-                  Model OpenAI
+                  Model OpenAI / LM Studio
                 </label>
                 <input
                   id="cfg-oai-model"
                   value={openaiModel}
                   onChange={(e) => setOpenaiModel(e.target.value)}
+                  placeholder="Contoh: gpt-4o-mini atau nama model Qwen di LM Studio"
                   className="w-full h-10 px-3 rounded-md border border-border-input bg-surface text-sm text-text"
                 />
               </div>
@@ -1019,7 +1023,7 @@ export function AdminDashboardPage() {
               </div>
               <div>
                 <label htmlFor="cfg-oai-key" className="text-xs font-semibold text-text block mb-1">
-                  OpenAI API Key Baru{" "}
+                  OpenAI / LM Studio API Key Baru{" "}
                   {settings.openai_api_key_masked ? `(${settings.openai_api_key_masked})` : "(belum diset)"}
                 </label>
                 <input
@@ -1031,6 +1035,22 @@ export function AdminDashboardPage() {
                   placeholder="Kosongkan jika tidak diubah"
                   className="w-full h-10 px-3 rounded-md border border-border-input bg-surface text-sm text-text"
                 />
+              </div>
+              <div className="sm:col-span-2">
+                <label htmlFor="cfg-oai-base-url" className="text-xs font-semibold text-text block mb-1">
+                  Base URL OpenAI / LM Studio
+                </label>
+                <input
+                  id="cfg-oai-base-url"
+                  type="url"
+                  value={openaiBaseUrl}
+                  onChange={(e) => setOpenaiBaseUrl(e.target.value)}
+                  placeholder="https://api.openai.com/v1 atau https://domain-tunnel-anda/v1"
+                  className="w-full h-10 px-3 rounded-md border border-border-input bg-surface text-sm text-text"
+                />
+                <p className="text-[11px] text-muted mt-1 mb-0">
+                  Untuk LM Studio dari server cloud (Render), gunakan URL HTTPS publik (mis. Cloudflare Tunnel / ngrok) yang mengarah ke port LM Studio + <code>/v1</code>.
+                </p>
               </div>
             </div>
 

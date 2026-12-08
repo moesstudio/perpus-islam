@@ -1126,6 +1126,7 @@ pub async fn admin_get_settings(
         "llm_provider": cfg.llm_provider,
         "gemini_model": cfg.gemini_model,
         "openai_model": cfg.openai_model,
+        "openai_base_url": cfg.openai_base_url,
         "gemini_api_key_configured": cfg.gemini_api_key.is_some(),
         "gemini_api_key_masked": mask_secret(cfg.gemini_api_key.as_deref()),
         "openai_api_key_configured": cfg.openai_api_key.is_some(),
@@ -1142,6 +1143,7 @@ pub struct AdminUpdateSettingsInput {
     pub llm_provider: Option<String>,
     pub gemini_model: Option<String>,
     pub openai_model: Option<String>,
+    pub openai_base_url: Option<String>,
     pub gemini_api_key: Option<String>,
     pub openai_api_key: Option<String>,
     pub payment_provider: Option<String>,
@@ -1167,6 +1169,10 @@ pub async fn admin_update_settings(
         }
         if let Some(m) = input.openai_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             rt.openai_model = Some(m.to_string());
+        }
+        if let Some(u) = input.openai_base_url {
+            let trimmed = u.trim().trim_end_matches('/').to_string();
+            rt.openai_base_url = if trimmed.is_empty() { None } else { Some(trimmed) };
         }
         if let Some(k) = input.gemini_api_key {
             let trimmed = k.trim().to_string();

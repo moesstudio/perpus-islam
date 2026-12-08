@@ -19,6 +19,7 @@ pub struct AppConfig {
     pub gemini_model: String,
     pub openai_api_key: Option<String>,
     pub openai_model: String,
+    pub openai_base_url: String,
     pub payment_provider: String,
     pub midtrans_server_key: Option<String>,
     pub midtrans_is_production: bool,
@@ -75,6 +76,10 @@ impl AppConfig {
             openai_api_key: env_non_empty("OPENAI_API_KEY"),
             openai_model: env_non_empty("OPENAI_MODEL")
                 .unwrap_or_else(|| "gpt-4o-mini".to_string()),
+            openai_base_url: env_non_empty("OPENAI_BASE_URL")
+                .unwrap_or_else(|| "https://api.openai.com/v1".to_string())
+                .trim_end_matches('/')
+                .to_string(),
             payment_provider: env_non_empty("PAYMENT_PROVIDER")
                 .unwrap_or_else(|| "sandbox".to_string())
                 .to_lowercase(),
@@ -114,6 +119,7 @@ impl AppConfig {
             gemini_model: "gemini-2.5-flash".to_string(),
             openai_api_key: None,
             openai_model: "gpt-4o-mini".to_string(),
+            openai_base_url: "https://api.openai.com/v1".to_string(),
             payment_provider: "sandbox".to_string(),
             midtrans_server_key: Some("test-midtrans-server-key".to_string()),
             midtrans_is_production: false,
