@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { ArrowUp, BookOpen, Crown, History, Plus, X } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
 import { AppShell } from "../components/AppShell";
@@ -12,6 +12,107 @@ const SUGGESTED = [
   "Apa tafsir ayat Kursi menurut Tafsir al-Jalalain?",
   "Apa syarat shalat menurut Fathul Muin?",
 ];
+
+function renderInlineMarkdown(text: string): (string | JSX.Element)[] {
+  const parts = text.split(/(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+      return (
+        <strong key={idx} className="font-bold text-text">
+          {part.slice(2, -2)}
+        </strong>
+      );
+    }
+    if (part.startsWith("*") && part.endsWith("*") && part.length > 2) {
+      return (
+        <em key={idx} className="italic">
+          {part.slice(1, -1)}
+        </em>
+      );
+    }
+    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+      return (
+        <code key={idx} className="px-1 py-0.5 rounded bg-surface-subtle text-xs font-mono">
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    return <Fragment key={idx}>{part}</Fragment>;
+  });
+}
+
+function MarkdownMessage({ content }: { content: string }) {
+  const lines = content.split("\n");
+  const blocks: JSX.Element[] = [];
+  let listItems: { ordered: boolean; text: string }[] = [];
+
+  const flushList = (keyBase: number) => {
+    if (listItems.length === 0) return;
+    const isOrdered = listItems[0].ordered;
+    const Tag = isOrdered ? "ol" : "ul";
+    blocks.push(
+      <Tag
+        key={`list-${keyBase}`}
+        className={`${isOrdered ? "list-decimal" : "list-disc"} pl-5 my-1 flex flex-col gap-1 text-sm leading-relaxed`}
+      >
+        {listItems.map((item, i) => (
+          <li key={i}>{renderInlineMarkdown(item.text)}</li>
+        ))}
+      </Tag>
+    );
+    listItems = [];
+  };
+
+  lines.forEach((rawLine, idx) => {
+    const line = rawLine.trim();
+    if (!line) {
+      flushList(idx);
+      return;
+    }
+    if (/^---+$/.test(line)) {
+      flushList(idx);
+      blocks.push(<hr key={`hr-${idx}`} className="border-border my-1" />);
+      return;
+    }
+    const hMatch = line.match(/^(#{1,3})\s+(.+)$/);
+    if (hMatch) {
+      flushList(idx);
+      const level = hMatch[1].length;
+      blocks.push(
+        <div
+          key={`h-${idx}`}
+          className={`${
+            level === 1 ? "text-base" : level === 2 ? "text-[15px]" : "text-sm"
+          } font-bold text-accent mt-1.5`}
+        >
+          {renderInlineMarkdown(hMatch[2])}
+        </div>
+      );
+      return;
+    }
+    const ulMatch = line.match(/^[-*•]\s+(.+)$/);
+    if (ulMatch) {
+      if (listItems.length > 0 && listItems[0].ordered) flushList(idx);
+      listItems.push({ ordered: false, text: ulMatch[1] });
+      return;
+    }
+    const olMatch = line.match(/^\d+\.\s+(.+)$/);
+    if (olMatch) {
+      if (listItems.length > 0 && !listItems[0].ordered) flushList(idx);
+      listItems.push({ ordered: true, text: olMatch[1] });
+      return;
+    }
+    flushList(idx);
+    blocks.push(
+      <p key={`p-${idx}`} className="text-sm m-0 leading-relaxed">
+        {renderInlineMarkdown(line)}
+      </p>
+    );
+  });
+  flushList(lines.length);
+
+  return <div className="flex flex-col gap-2">{blocks}</div>;
+}
 
 export function TanyaAiPage() {
   const { user, setGateBanner, updateUserLocal } = useApp();
@@ -176,7 +277,11 @@ export function TanyaAiPage() {
                     : "bg-surface border border-border text-text shadow-card"
                 }`}
               >
-                <p className="text-sm m-0 whitespace-pre-line leading-relaxed">{msg.content}</p>
+                {msg.role === "user" ? (
+                  <p className="text-sm m-0 whitespace-pre-line leading-relaxed">{msg.content}</p>
+                ) : (
+                  <MarkdownMessage content={msg.content} />
+                )}
                 {msg.citations && msg.citations.length > 0 && (
                   <div className="pt-2 border-t border-border flex flex-col gap-2">
                     <span className="text-xs font-bold text-muted">Sumber rujukan kitab:</span>

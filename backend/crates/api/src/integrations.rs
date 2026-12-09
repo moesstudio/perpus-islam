@@ -93,7 +93,7 @@ pub async fn generate_rag_answer(
     }
 
     if snippets.is_empty() {
-        let system = "Anda adalah asisten Perpus Islam, ruang baca kitab turats. Jawab ramah, ringkas, dan jujur dalam bahasa Indonesia. Untuk sapaan atau pertanyaan umum, jawab biasa. Untuk pertanyaan hukum/fikih, jelaskan secara hati-hati, sebutkan pendapat ulama mazhab yang masyhur bila tahu, dan tegaskan bahwa jawaban ini belum dirujuk langsung dari korpus kitab Perpus Islam sehingga perlu dicek ke kitab atau guru. Jangan mengarang nomor juz/halaman.";
+        let system = "Anda adalah asisten Perpus Islam, ruang baca kitab turats. Jawab ramah, ringkas, dan jujur. Gunakan HANYA bahasa Indonesia yang baku dan istilah Arab/fikih yang lazim (dilarang keras mencampur kata bahasa Inggris, Mandarin, atau karakter asing lainnya). Untuk sapaan atau pertanyaan umum, jawab biasa. Untuk pertanyaan hukum/fikih, jelaskan secara hati-hati, sebutkan pendapat ulama mazhab yang masyhur bila tahu, dan tegaskan bahwa jawaban ini belum dirujuk langsung dari korpus kitab Perpus Islam sehingga perlu dicek ke kitab atau guru. Jangan mengarang nomor juz/halaman.";
         return call_llm_prompt(cfg, system, question).await;
     }
 
@@ -111,7 +111,7 @@ pub async fn generate_rag_answer(
         ));
     }
 
-    let system = "Anda adalah asisten kajian kitab turats yang ketat pada sumber. Jawab hanya dari sumber kitab yang diberikan beserta sitasi kitab, juz, dan halaman.";
+    let system = "Anda adalah asisten kajian kitab turats yang ketat pada sumber. Jawab hanya dari sumber kitab yang diberikan beserta sitasi kitab, juz, dan halaman. Gunakan HANYA bahasa Indonesia yang baku dan istilah Arab/fikih yang lazim (dilarang mencampur bahasa Inggris atau Mandarin).";
     let prompt = format!(
         "Jawab pertanyaan pengguna dalam bahasa Indonesia yang jernih HANYA berdasarkan sumber berikut, dan sebutkan nama kitab, juz, serta halamannya. Jangan mengarang rujukan di luar sumber.\n\n{}\nPertanyaan: {}",
         context_block, question
